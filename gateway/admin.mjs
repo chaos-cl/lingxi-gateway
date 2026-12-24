@@ -88,7 +88,7 @@ export function createAdminApi(ctx) {
 
   /** 验证凭据：临时 mint 一次，确认可用 */
   async function verifyCredentials(sid, cookie) {
-    const probe = new (tokens.constructor)({ sid, cookie });
+    const probe = new (tokens.constructor)({ sid, cookie, mintUrl: tokens.mintUrl, fetchImpl: tokens.fetchImpl, mintTimeoutMs: tokens.mintTimeoutMs });
     try {
       const t = await probe.mint();
       return { ok: true, phone: t.phone ? `${t.phone.slice(0, 3)}****${t.phone.slice(-4)}` : "", userId: t.userId || "" };
@@ -211,7 +211,7 @@ export function createAdminApi(ctx) {
         const byId = new Map(agg.models.map((m) => [m.model, m]));
         json(res, 200, {
           models: MODELS.map((m) => ({
-            id: m.id, name: m.name, maxInput: m.maxInput, thinkable: m.thinkable, desc: m.desc,
+            id: m.id, name: m.name, maxInput: m.maxInput, maxSingleInput: m.maxSingleInput || m.maxInput, thinkable: m.thinkable, vision: !!m.vision, desc: m.desc,
             usage: byId.get(m.id) || { calls: 0, outputTokens: 0, errors: 0, elapsedMs: 0 },
           })),
         });

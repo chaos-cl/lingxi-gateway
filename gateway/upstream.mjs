@@ -1,14 +1,81 @@
 /**
- * 139 AI 上游客户端：
- *  - chat/config 模型切换（用户级全局配置 → 互斥锁保护"切模型→对话首包"临界区）
- *  - chat/v2/add SSE 流式对话（异步生成器逐事件吐出）
- *  - 认证失败自动重铸 token 并重试一次
+ * 139 AI 上游客户端（WebSocket `chat.send` 协议版，2026-12-24 迁移）：
+ *
+ * 背景：上游已废弃 `POST /api/outer/assistant/chat/v2/add`（调用仅创建空会话并返回 `01000001 参数错误`），
+ * 官方网页与客户端现统一通过 WebSocket 网关收发对话：
+ *   - 建连：`wss://ai.yun.139.com/ws/agent/chat?sourceChannel=10175&token=<encodeURIComponent(basic)>&deviceId=<uuid>`
+ *     服务端先推 `{"type":"hello-ok"}` 与纯文本 `"连接成功"`；心跳为客户端发纯文本 `"PING"`、服务端回 `"PONG"`。
+ *   - 发消息：`method: "chat.send"`，`params.modelCode` **按请求独立指定模型**，不依赖账号级全局 `/chat/config`，
+ *     因此不同模型并发天然隔离、无需 State Barrier。`params.sessionId` 用于在同一会话内继续多轮上下文。
+ *   - 下行帧：`type:"res", event:"agent"`，`payload.stream` 取值为 `lifecycle` / `assistant` / `tool` / `compaction`，
+ *     `payload.blocks[]` 中 `blockType:"reasoning_content"` 为思考、`blockType:"content"` 为正文，
+ *     `blockType:"tool"` / `"lead_copy"` / `"leadCopy"` / `"ending"` / `"event"` 为非正文块（忽略或仅提取引用）。
+ *     增量取 `b.phase === "update"` 的 `b.deltaContent.content`（按 `blockId` + `b.index` 去重）；
+ *     `b.phase === "final"` 的 `fullContent` 为全文快照，仅做差值补缺，绝不整体重复追加。
+ *     一轮正常结束标志：`payload.stream === "lifecycle" && payload.phase === "final"` 且无 errorCode。
+ *
+ * 关键限制（2026-12-24 线上实测）：
+ *   - 单条 `params.message` 硬上限为 50,000 字符，超出返回 `01000001 消息内容超过最大长度限制`。
+ *   - 会话级上下文预算（`config/get` 的 `maxInputLength`，如 800000）在同 `sessionId` 多轮间累积生效。
+ *   - 因此网关收到超过单条上限（默认分段阈值 45,000 字符，留足安全余量）的单轮 `dialogue` 时，自动在同一条 WS、
+ *     同一个 `sessionId` 下分片顺序投喂：前 N-1 片仅要求模型确认记住（其确认文本**不输出给调用方**），
+ *     最后一片附带完整作答指令，只把最后一片的正文流式产出给上层 `app.mjs`。
+ *
+ * 输出契约（供 `gateway/app.mjs` 消费）：
+ *   - 正文增量：`{ data: { sessionId, flowResult: { modelType, outContent } }, _gw: { sawStop: false, incomplete: false } }`
+ *   - 思考增量：`{ data: { sessionId, flowResult: { modelType, reasoningContent } }, _gw: { sawStop: false, incomplete: false } }`
+ *   - 正常结束：`{ data: { sessionId, flowResult: { modelType, finishReason: "stop" } }, _gw: { sawStop: true, incomplete: false } }`
+ *   - 异常断流（未收到 lifecycle final 即断开）：yield `{ data: { sessionId, flowResult: {} }, _gw: { sawStop: false, incomplete: true, error } }` 后 return，绝不伪造 stop。
  */
 import crypto from "node:crypto";
 
-const AI_BASE = "https://ai.yun.139.com/api/outer/assistant";
+export const DEFAULT_AI_BASE = "https://ai.yun.139.com/api/outer/assistant";
+export const DEFAULT_WS_URL = "wss://ai.yun.139.com/ws/agent/chat";
+export const DEFAULT_MAX_SINGLE_MESSAGE_CHARS = 45000; // 上游硬上限 50,000 的安全分段阈值
+export const UPSTREAM_SINGLE_MESSAGE_HARD_LIMIT = 50000;
 export const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
-const AUTH_ERR_RE = /token|auth|login|session|认证|鉴权|登录|失效|未授权/i;
+
+// 精准鉴权失效判定：不匹配单独的 "session"/"token" 单词，只匹配明确鉴权短语或结构化错误码
+const AUTH_CODE_SET = new Set([
+  "FA_INVALID_SESSION", "01000002", "AUTH_FAILED", "TOKEN_EXPIRED", "UNAUTHORIZED",
+]);
+const AUTH_PHRASE_RE = /(FA_INVALID_SESSION|token\s*(?:已)?(?:过期|失效|无效|错误)|invalid\s+token|token\s+invalid|session\s+(?:expired|invalid)|(?:邮箱)?会话(?:已)?(?:过期|失效|无效)|登录(?:已)?(?:失效|过期)|未登录|重新登录|鉴权失败|认证失败|未授权|access\s+token\s+(?:expired|invalid))/i;
+
+const QUOTA_RE = /(配额|额度|quota|rate\s*limit|too\s*many\s*requests|请求过于频繁|limit\s+exceeded)/i;
+const RISK_RE = /(风控|风险拦截|安全审核|内容违规|敏感词|触发安全|security\s+audit|risk\s+control)/i;
+const INPUT_LIMIT_RE = /(消息内容超过最大长度限制|超过最大长度|上下文.*(?:超限|过长|超出|长度限制|长度上限|token)|context.*(?:overflow|length|too\s+long)|maximum\s+context|参数错误)/i;
+
+export function isAuthFailure(status, objOrMessage) {
+  if (status === 401) return true;
+  const msg = typeof objOrMessage === "string" ? objOrMessage : (objOrMessage?.message || objOrMessage?.summary || objOrMessage?.errorMessage || "");
+  const code = typeof objOrMessage === "object" && objOrMessage ? String(objOrMessage.code ?? objOrMessage.errorCode ?? "") : "";
+  if (code && AUTH_CODE_SET.has(code)) return true;
+  if (status === 403 && AUTH_PHRASE_RE.test(msg)) return true;
+  return AUTH_PHRASE_RE.test(String(msg || ""));
+}
+
+export function classifyUpstreamError(status, jsonOrText, rawText = "") {
+  const msg = typeof jsonOrText === "object" && jsonOrText
+    ? (jsonOrText.message || jsonOrText.errorMessage || jsonOrText.summary || JSON.stringify(jsonOrText).slice(0, 200))
+    : String(jsonOrText || rawText || "");
+  const code = typeof jsonOrText === "object" && jsonOrText
+    ? String(jsonOrText.code ?? jsonOrText.errorCode ?? "") : "";
+  if (isAuthFailure(status, jsonOrText)) {
+    return new UpstreamError(`上游鉴权失败：${msg || "Token 失效或会话未授权"}`, { status: 401, upstream: jsonOrText });
+  }
+  if (status === 429 || code === "429" || code === "01000429" || QUOTA_RE.test(msg)) {
+    return new UpstreamError(`上游配额/限流：${msg || "请求过于频繁或配额已耗尽"}`, { status: 429, upstream: jsonOrText });
+  }
+  if (status === 403 || RISK_RE.test(msg)) {
+    return new UpstreamError(`上游风控/权限拦截：${msg || "请求被安全策略拦截"}`, { status: 403, upstream: jsonOrText });
+  }
+  // 上游明确输入参数/长度超限（如 01000001 消息内容超过最大长度限制）映射 HTTP 400
+  if (INPUT_LIMIT_RE.test(msg) || code === "CONTEXT_OVERFLOW" || code === "context_length_exceeded" || code === "01000400") {
+    return new UpstreamError(`上游请求参数/长度错误：${msg}`, { status: 400, upstream: jsonOrText });
+  }
+  const httpStatus = status >= 400 && status < 500 ? status : 502;
+  return new UpstreamError(`上游对话失败：${msg || `HTTP ${status}`}`, { status: httpStatus, upstream: jsonOrText });
+}
 
 export class UpstreamError extends Error {
   constructor(message, { status = 502, upstream = null } = {}) {
@@ -18,181 +85,663 @@ export class UpstreamError extends Error {
   }
 }
 
+export function deriveWsBaseUrl(aiBaseUrl) {
+  if (!aiBaseUrl) return DEFAULT_WS_URL;
+  try {
+    const u = new URL(aiBaseUrl);
+    if (u.protocol === "ws:" || u.protocol === "wss:") return u.origin + (u.pathname && u.pathname !== "/" ? u.pathname : "/ws/agent/chat");
+    const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+    return `${wsProto}//${u.host}/ws/agent/chat`;
+  } catch {
+    return DEFAULT_WS_URL;
+  }
+}
+
+function isReasonBlockType(bt) {
+  const s = String(bt || "").toLowerCase();
+  return s.includes("think") || s.includes("reason");
+}
+
+/** 与官方前端 ko(blockType) 对齐：判断该 blockType 是否属于正文文本块 */
+function isContentBlockType(bt) {
+  const t = String(bt || "").toLowerCase();
+  if (!t || t.includes("think") || t.includes("reason")) return false;
+  if (t === "ending" || t === "tool" || t === "event" || t === "lead_copy" || t === "leadcopy" || t === "compaction") return false;
+  return t.includes("text") || t.includes("answer") || t.includes("message") || t.includes("content") || t.includes("html");
+}
+
+function buildImageAttachment(meta) {
+  const now = Date.now();
+  return {
+    kind: "image",
+    attachmentId: String(meta.fileId),
+    name: meta.name || "image.png",
+    fileType: "image",
+    url: "",
+    src: "",
+    previewUrl: "",
+    fileSize: Number(meta.size || 0),
+    size: Number(meta.size || 0),
+    updatedAt: now,
+    createdAt: now,
+    parentFileId: meta.parentFileId || "",
+    thumbnailUrl: "",
+    thumbnailUrls: [],
+  };
+}
+
+/** 把超长单轮文本切分成 <= maxChars 的片段（尽量在换行边界切分） */
+export function splitLongDialogue(text, maxChars = DEFAULT_MAX_SINGLE_MESSAGE_CHARS) {
+  if (!text || text.length <= maxChars) return [text || ""];
+  const parts = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const end = Math.min(text.length, pos + maxChars);
+    if (end >= text.length) {
+      parts.push(text.slice(pos));
+      break;
+    }
+    // 尽量在换行符处断开，避免切断工具 JSON/代码块语句中间（但优先保证长度严格 <= maxChars）
+    const winStart = Math.max(pos + Math.floor(maxChars * 0.7), pos);
+    const nl = text.lastIndexOf("\n", end);
+    const cut = nl >= winStart ? nl + 1 : end;
+    parts.push(text.slice(pos, cut));
+    pos = cut;
+  }
+  return parts;
+}
+
 export class Upstream {
-  constructor(tokens) {
+  constructor(tokens, {
+    aiBaseUrl = DEFAULT_AI_BASE,
+    wsUrl = null,
+    fetchImpl = null,
+    wsFactory = null,
+    requestTimeoutMs = 30000,
+    connectTimeoutMs = 15000,
+    idleTimeoutMs = 120000,
+    pingIntervalMs = 25000,
+    maxSingleMessageChars = DEFAULT_MAX_SINGLE_MESSAGE_CHARS,
+    onLog = null,
+  } = {}) {
     this.tokens = tokens;
-    this._modelState = null; // 最近一次 chat/config 设置的 "modelType|think"
-    this._lock = Promise.resolve();
+    this.aiBaseUrl = (aiBaseUrl || DEFAULT_AI_BASE).replace(/\/+$/, "");
+    this.wsUrl = wsUrl || deriveWsBaseUrl(this.aiBaseUrl);
+    this.fetchImpl = fetchImpl || ((...args) => globalThis.fetch(...args));
+    this.wsFactory = wsFactory || ((url) => new WebSocket(url));
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.pingIntervalMs = pingIntervalMs;
+    this.maxSingleMessageChars = maxSingleMessageChars > 0 ? maxSingleMessageChars : DEFAULT_MAX_SINGLE_MESSAGE_CHARS;
+    this.onLog = onLog;
+    this._modelState = null; // 最近一次请求使用的 "model|think"（兼容 /healthz 与 admin 读取）
   }
 
-  /* ---------- 简单互斥锁 ---------- */
-  async _acquire() {
-    const prev = this._lock;
-    let release;
-    this._lock = new Promise((r) => (release = r));
-    await prev;
-    return release;
-  }
-
-  /* ---------- 基础请求 ---------- */
-  _headers(basic, { sse = false } = {}) {
-    const h = {
-      Authorization: basic,
-      "Content-Type": "application/json",
-      "User-Agent": UA,
-      "x-yun-api-version": "v1",
-      "x-yun-client-info": "3g||30|||||||1920/1200|zh-CN||||",
-      "x-yun-app-channel": "10175",
-      "x-yun-tid": crypto.randomUUID(),
-      Origin: "https://appmail10.mail.10086.cn",
-      Referer: "https://appmail10.mail.10086.cn/",
-    };
-    if (sse) h.accept = "text/event-stream";
-    return h;
-  }
-
-  async _fetchJson(path, body, signal) {
-    const { basic } = await this.tokens.get();
-    const res = await fetch(AI_BASE + path, {
-      method: "POST",
-      headers: this._headers(basic),
-      body: JSON.stringify(body),
-      signal,
-    });
-    return { res, json: await res.json().catch(() => null) };
-  }
-
-  /* ---------- 模型切换（须持锁调用） ---------- */
-  async _ensureModelLocked(modelType, think, signal) {
-    const key = `${modelType}|${think ? 1 : 0}`;
-    if (this._modelState === key) return;
-    const body = {
-      modelType,
+  /** 组装一条 chat.send 请求帧 */
+  _buildSendFrame({ model, think, message, sessionId, webSearch, images, deviceId }) {
+    const tid = "web-" + crypto.randomUUID().replace(/-/g, "").slice(0, 16) + "-" + Date.now().toString(36).slice(-4);
+    const params = {
+      agentType: "lingxi",
+      agentId: "lingxi",
       sourceChannel: "10175",
-      modelThinkingStatus: !!think,
-      networkSearchStatus: false, // 联网由 add 请求逐次控制
-      baseIdList: [],
+      modelCode: model,
+      requestTime: Date.now(),
+      versionInfo: { pcVersion: "8.6.0", h5Version: "3.3.1" },
+      message,
+      attachments: (images && images.length) ? images.map(buildImageAttachment) : [],
+      extra: {
+        enableForceNetworkSearch: !!webSearch,
+        enableModelThinking: !!think,
+        enableKey: "",
+        userContext: {},
+      },
     };
-    let { res, json } = await this._fetchJson("/chat/config", body, signal);
-    if ((res.status === 401 || res.status === 403) || (json && json.success === false && AUTH_ERR_RE.test(json.message || ""))) {
-      // 认证失败：重铸后重试一次
-      this.tokens.invalidate();
-      ({ res, json } = await this._fetchJson("/chat/config", body, signal));
-    }
-    if (!json || json.success !== true) {
-      throw new UpstreamError(`模型切换失败（${modelType}）：${json ? json.message : `HTTP ${res.status}`}`, { upstream: json });
-    }
-    this._modelState = key;
+    if (sessionId) params.sessionId = String(sessionId);
+    return {
+      frame: JSON.stringify({
+        type: "req",
+        header: {
+          xYunVersion: "v1",
+          xYunAppChannel: "10175",
+          xYunClientInfo: `4||30|8.6.0|||${deviceId}|||1440/900|zh-CN||||`,
+          xYunTid: tid,
+        },
+        method: "chat.send",
+        params,
+      }),
+      tid,
+    };
   }
 
-  /* ---------- 对话主流程（异步生成器，逐 SSE 事件 yield） ---------- */
-  async *chat({ model, think, dialogue, sessionId = "", webSearch = false, signal, images = [] }) {
-    // 快速路径：模型状态已一致时不必抢锁。否则同一模型的并发请求会互相排队到"首包"，
-    // 一个 5 分钟的长思考流会把其他请求一起堵住（线上 p10 速度只有 3 字符/s 就是这个原因）。
-    const needSwitch = this._modelState !== `${model}|${think ? 1 : 0}`;
-    const release = needSwitch ? await this._acquire() : null;
-    let released = !needSwitch;
-    const rel = () => { if (!released) { released = true; release(); } };
-    try {
-      if (needSwitch) await this._ensureModelLocked(model, think, signal);
+  _wsUrlWithToken(basic, deviceId) {
+    const sep = this.wsUrl.includes("?") ? "&" : "?";
+    return `${this.wsUrl}${sep}sourceChannel=10175&token=${encodeURIComponent(basic)}&deviceId=${encodeURIComponent(deviceId)}`;
+  }
 
-      const send = async () => {
-        const { basic, userId } = await this.tokens.get();
-        const body = {
-          applicationType: "chat",
-          sessionId: sessionId || "",
-          dialogueInput: {
-            dialogue,
-            prompt: "",
-            inputTime: new Date().toISOString(),
-            // 图片对话的命令码（webui 抓包实锤）：036/036006 = 携带图片附件
-            command: images.length ? { command: "036", subCommand: "036006" } : null,
-            resourceType: "0",
-            resourceId: "",
-            dialogueType: "0",
-            commandType: 1,
-            enableForceNetworkSearch: !!webSearch,
-            enableAllNetworkSearch: false,
-            enableAiSearch: false,
-            extInfo: JSON.stringify({
-              pcVersion: "1.7.0", h5Version: "3.2.0", dialogueType: "noAiEditDialogue",
-              ...(images.length ? { fileName: images[0].name } : {}),
-            }),
-            versionInfo: { pcVersion: "1.7.0", h5Version: "3.2.0" },
-            toolSetting: { imageToolSetting: { enableLlmDescribe: false } },
-            // 图片附件（webui 抓包实锤）：attachmentTypeList [3] = 图片，file 引用云盘 fileId
-            attachment: images.length
-              ? {
-                  attachmentTypeList: [3],
-                  fileList: images.map((i) => ({ fileId: i.fileId, parentFileId: i.parentFileId, name: i.name, type: "file", size: i.size })),
-                }
-              : {},
-            aiWritingSetting: {},
-            enableModelThinking: !!think,
-            enableKnowledgeAndNetworkSearch: false,
-          },
-          sourceChannel: "10175",
-          userId,
-          continuationInfo: null,
+  /**
+   * 单次对话（内部可能为超长输入自动分段多次 chat.send）。
+   * 必须：错误在尚未 yield 任何业务帧时 throw（让 app.mjs 拿到真实 HTTP 401/429/400）；
+   *       已 yield 正文后遇到业务错误帧同样 throw（app.mjs 写流内 error 帧）；
+   *       WS 未收到 lifecycle final 异常关闭 → yield incomplete 控制帧并 return，绝不伪造 stop。
+   */
+  async *chat(params) {
+    const { model, think, dialogue = "", sessionId: explicitSid = "", webSearch = false, signal } = params;
+    const images = Array.isArray(params.images) ? params.images : [];
+    const singleLimit = params.maxSingleMessageChars || this.maxSingleMessageChars;
+    this._modelState = `${model}|${think ? 1 : 0}`;
+
+    if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+
+    const parts = splitLongDialogue(dialogue, singleLimit);
+    if (parts.length > 1) {
+      this.onLog?.(`[upstream] 单轮输入 ${dialogue.length} 字符超过单条 message 上限，自动拆为 ${parts.length} 段在同一 sessionId 内顺序投喂`);
+    }
+
+    // 显式 sessionId（客户端通过 x-139-session-id 传入）：沿用会话多轮；
+    // 否则本轮新开会话：超长分段共享同一个内部新建 sid，分段之间不串外部其它请求。
+    let workingSid = explicitSid ? String(explicitSid) : "";
+    let retriedAuth = false;
+    let emittedToCaller = false; // 是否已经向调用方 yield 过业务帧（一旦 true，绝不再重发本轮，避免客户端正文翻倍）
+
+    for (let partIdx = 0; partIdx < parts.length; partIdx++) {
+      if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+      const isLastPart = partIdx === parts.length - 1;
+      let partMessage;
+      if (parts.length === 1) {
+        partMessage = parts[0];
+      } else if (isLastPart) {
+        // 最后一段保持原文（其中末尾包含用户的真实问题与工具/续写指令），仅前缀一句衔接提示确保单条 <= 上限
+        const hint = `（接上文第 ${partIdx} 部分背景资料，以下为最后一部分原文，请结合上文完整背景直接回应末尾指令）\n`;
+        const budgetForRaw = Math.max(1000, singleLimit - hint.length - 16);
+        const rawLast = parts[partIdx];
+        partMessage = hint + (rawLast.length > budgetForRaw ? rawLast.slice(-budgetForRaw) : rawLast);
+      } else {
+        const prefix = `（系统分段投喂说明：用户提交的超长背景资料共 ${parts.length} 部分，当前为第 ${partIdx + 1}/${parts.length} 部分。请完整记住本部分信息供后续作答，本轮只回复「已接收第 ${partIdx + 1} 部分」，不要作答或总结。）\n\n`;
+        partMessage = (prefix + parts[partIdx]).slice(0, singleLimit);
+      }
+      const partAttach = (images.length && isLastPart) ? images : [];
+      let attemptRetriedAuth = false;
+      let result;
+      // 支持单次分段内部的鉴权重试（最多 1 次重铸）
+      while (true) {
+        try {
+          // 手动驱动内层迭代器，精确跟踪是否已向外 yield 业务正文/思考帧（_gw.progress 心跳不算业务帧）
+          const inner = this._runOneWsTurn({
+            model, think, message: partMessage, sessionId: workingSid, webSearch, images: partAttach, signal,
+            emitBody: isLastPart, // 仅最后一段的正文/思考向 app.mjs 输出
+          })[Symbol.asyncIterator]();
+          let doneVal;
+          try {
+            while (true) {
+              const step = await inner.next();
+              if (step.done) { doneVal = step.value || {}; break; }
+              if (step.value?._gw?.progress) {
+                yield step.value; // 内部进度心跳：刷新 app.mjs armIdle 计时器，不写正文
+                continue;
+              }
+              emittedToCaller = true;
+              yield step.value;
+            }
+          } finally {
+            try { await inner.return?.(); } catch { /* ignore */ }
+          }
+          result = doneVal || {};
+          break;
+        } catch (e) {
+          if (signal?.aborted || e?.name === "AbortError" || (signal && e === signal.reason)) throw (signal.reason || e);
+          if (e?.isAuthError && !attemptRetriedAuth && !emittedToCaller) {
+            attemptRetriedAuth = true;
+            retriedAuth = true;
+            this.onLog?.("[upstream] 上游鉴权失效，重铸 Token 后重连重试一次");
+            try {
+              this.tokens.invalidate();
+              await this.tokens.get(true);
+            } catch (mintErr) {
+              throw classifyUpstreamError(401, { message: mintErr?.message || e.message });
+            }
+            continue;
+          }
+          throw e;
+        }
+      }
+
+      if (result.sessionId) workingSid = result.sessionId;
+      if (result.incomplete) {
+        // 中间分段（尚未向客户端输出任何正文）若断流/超时，直接抛 502 明确告知分段投喂失败；
+        // 绝不可伪装成 finish_reason:"length" 把缺失背景导致的半截回复当作正常生成截断交付。
+        if (!isLastPart) {
+          throw new UpstreamError(`超长输入分段投喂第 ${partIdx + 1}/${parts.length} 段未完成：${result.error || "上游提前断开"}`, { status: 502 });
+        }
+        yield {
+          data: { sessionId: workingSid || undefined, flowResult: {} },
+          _gw: { sawStop: false, incomplete: true, lastEventId: null, error: result.error || "上游流提前结束（未收到 lifecycle final）" },
         };
-        return fetch(AI_BASE + "/chat/v2/add", {
-          method: "POST",
-          headers: this._headers(basic, { sse: true }),
-          body: JSON.stringify(body),
-          signal,
+        return { sawStop: false, error: result.error || "incomplete" };
+      }
+      if (!isLastPart) {
+        // 每个非末尾分段完成时产出一个内部进度控制帧（刷新 app.mjs 的 armIdle，不向 SSE 输出正文）
+        yield { data: { sessionId: workingSid || undefined, flowResult: {} }, _gw: { progress: true, part: partIdx + 1, totalParts: parts.length } };
+      }
+    }
+    void retriedAuth;
+
+    // 所有分段（实际只有最后一段 emitBody=true）正常结束 → 产出唯一 finishReason: "stop"
+    yield {
+      data: {
+        sessionId: workingSid || undefined,
+        flowResult: { modelType: model, finishReason: "stop" },
+      },
+      _gw: { sawStop: true, incomplete: false, lastEventId: null },
+    };
+    return { sawStop: true, error: null };
+  }
+
+  /** 在一条独立 WebSocket 上执行一次 chat.send 并消费到 lifecycle final（或断流） */
+  async *_runOneWsTurn({ model, think, message, sessionId, webSearch, images, signal, emitBody = true }) {
+    const { basic } = await this.tokens.get();
+    if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+    const deviceId = crypto.randomUUID();
+    const url = this._wsUrlWithToken(basic, deviceId);
+
+    const ws = this.wsFactory(url);
+    let sid = sessionId || "";
+    let roundId = "";
+    let tid = "";
+    let emittedAny = false;
+    let sawLifecycleFinal = false;
+    let finished = false;
+
+    // 事件队列 + 唤醒器（桥接 WS 事件回调 → async generator 的 yield）
+    const queue = [];
+    let wake = null;
+    const pushEvent = (item) => {
+      queue.push(item);
+      if (wake) {
+        const fn = wake;
+        wake = null;
+        fn();
+      }
+    };
+
+    // 正文块聚合状态（对齐官方 qr(Eo()) 合并语义）
+    const contentBlocks = new Map(); // blockId -> { text, seenIndexes:Set, order }
+    const reasoningBlocks = new Map();
+    let prevEmittedContentTotal = ""; // 按官方 vs() 语义合并后的已产出正文（用于 final fullContent 纠偏）
+    let lastStreamContentKey = null;  // 最近一个正在产出的正文 block 标识
+    const citations = [];
+    const seenCitationUrls = new Set();
+    let citationsEmitted = false;
+
+
+    let connectTimer = null;
+    let idleTimer = null;
+    let pingTimer = null;
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      if (connectTimer) clearTimeout(connectTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (pingTimer) clearInterval(pingTimer);
+      signal?.removeEventListener?.("abort", onAbort);
+      try { if (ws.readyState === WebSocket.OPEN || ws.readyState === 1 || ws.readyState === WebSocket.CONNECTING || ws.readyState === 0) ws.close(); } catch { /* ignore */ }
+    };
+
+    const onAbort = () => {
+      // 尽力通知上游停止生成（非必须，失败静默）
+      try {
+        if (sid && roundId && (ws.readyState === 1 || ws.readyState === WebSocket.OPEN)) {
+          ws.send(JSON.stringify({
+            type: "req",
+            header: { xYunVersion: "v1", xYunAppChannel: "10175", xYunTid: "stop-" + Date.now() },
+            method: "chat.stop",
+            params: { sessionId: sid, agentType: "lingxi", agentId: "lingxi", stopInfo: { roundId } },
+          }));
+        }
+      } catch { /* ignore */ }
+      cleanup();
+      pushEvent({ type: "abort" });
+    };
+
+    const armIdle = () => {
+      if (!this.idleTimeoutMs || this.idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        pushEvent({ type: "idle-timeout" });
+      }, this.idleTimeoutMs);
+    };
+
+    const handleUpstreamError = (errObj, rawFrame) => {
+      const code = String(errObj.code ?? errObj.errorCode ?? "");
+      const msg = errObj.message || errObj.errorMessage || errObj.summary || "上游返回错误";
+      // 鉴权失效：抛出带 isAuthError 标记的错误，由外层决定是否 invalidate + 重铸重试
+      if (isAuthFailure(errObj.httpStatus || 200, { code, errorCode: code, message: msg })) {
+        const e = classifyUpstreamError(401, { code, message: msg });
+        e.isAuthError = true;
+        throw e;
+      }
+      throw classifyUpstreamError(errObj.httpStatus || 200, { code, errorCode: code, message: msg }, rawFrame);
+    };
+
+    try {
+      if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+
+      // 1. 等待 WS 建连
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const ok = () => { if (!settled) { settled = true; cleanupConnectTimer(); resolve(); } };
+        const fail = (e) => { if (!settled) { settled = true; cleanupConnectTimer(); reject(e); } };
+        const cleanupConnectTimer = () => { if (connectTimer) clearTimeout(connectTimer); };
+        connectTimer = setTimeout(() => {
+          fail(new UpstreamError("上游 WebSocket 建连超时", { status: 504 }));
+        }, this.connectTimeoutMs);
+
+        ws.addEventListener("open", ok);
+        // 注意：WS 握手失败（error/close 发生在 open 之前）常见于 Token 失效（1006）或网络瞬断。
+        // 标记 isAuthError 供 chat() 在未产出任何业务帧时做一次重铸重试；若重铸后仍失败则返回 401/502 语义。
+        ws.addEventListener("error", (ev) => {
+          if (!settled) {
+            fail(Object.assign(new UpstreamError("上游 WebSocket 建连/握手失败：" + (ev.message || "网络或鉴权错误"), { status: 502 }), { isAuthError: true }));
+          }
         });
+        ws.addEventListener("close", (ev) => {
+          if (!settled) {
+            const code = ev.code || 1006;
+            fail(Object.assign(new UpstreamError(`上游 WebSocket 握手被关闭 (code=${code} ${ev.reason || ""})`, { status: 502 }), { isAuthError: true }));
+          }
+        });
+      });
+
+      if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+      armIdle();
+      if (this.pingIntervalMs > 0) {
+        pingTimer = setInterval(() => {
+          try {
+            if (ws.readyState === 1 || ws.readyState === WebSocket.OPEN) ws.send("PING");
+          } catch { /* ignore */ }
+        }, this.pingIntervalMs);
+        pingTimer.unref?.();
+      }
+
+      // 2. 注册消息/关闭监听并发送 chat.send
+      const onMessage = (ev) => {
+        const s = typeof ev.data === "string" ? ev.data : (Buffer.isBuffer(ev.data) ? ev.data.toString("utf8") : "");
+        // 心跳 PING/PONG 不算业务进展，绝不能重置 idle 计时器（否则模型真卡死时因每 25s 一次 PONG 而永不超时）
+        if (!s || s === "PONG" || s === "PING") return;
+        armIdle();
+        if (!s.startsWith("{")) return;
+        let j;
+        try { j = JSON.parse(s); } catch { return; }
+        if (!j || typeof j !== "object") return;
+        if (j.type === "hello-ok") return;
+        if (j.type === "pong") return;
+
+        const h = j.header || {};
+        const rTid = h.xYunTid || h.xyunTid || "";
+        const p = j.payload || j.data || {};
+
+        // 非业务 res（如响应 chat.send 的 ack 帧）：若明确 success:false 或 code 非成功，按错误处理
+        if (j.type === "res" && j.event !== "agent" && j.event !== "error" && !j.payload?.stream) {
+          if (j.success === false || (j.code && j.code !== "0" && j.code !== "0000" && j.code !== "200")) {
+            try { handleUpstreamError({ httpStatus: 200, code: j.code || "", message: j.message || j.summary || "上游请求被拒绝" }, s); }
+            catch (e) { pushEvent({ type: "error", error: e }); }
+          }
+          return;
+        }
+
+        // 关联到本轮：优先 roundId，其次请求前未绑定 roundId 时的 xYunTid
+        if (roundId) {
+          if (p.roundId && p.roundId !== roundId) return;
+        } else {
+          if (rTid && tid && rTid !== tid) return;
+        }
+        if (p.roundId) roundId = String(p.roundId);
+        if (p.sessionId) sid = String(p.sessionId);
+
+        // 错误帧检测：官方 `isError || (errorMessage && errorCode 非 0/0000)` 或 event=error / 顶层 success:false / 非 0 errorCode
+        const hasErrCode = p.errorCode != null && String(p.errorCode) !== "" && String(p.errorCode) !== "0" && String(p.errorCode) !== "0000";
+        const isErrPayload = p.isError === true
+          || (!!p.errorMessage && hasErrCode)
+          || (!!p.errorMessage && p.errorCode == null)
+          || j.event === "error"
+          || j.type === "error"
+          || j.success === false
+          || (j.code && j.code !== "0" && j.code !== "0000" && j.success === false);
+
+        if (isErrPayload || (hasErrCode && p.stream === "lifecycle")) {
+          const errMsg = p.errorMessage || p.message || j.message || j.summary || p.error?.message || "上游模型服务异常中断";
+          try {
+            handleUpstreamError({ httpStatus: 200, code: p.errorCode || j.code || j.errorCode || "", message: errMsg }, s);
+          } catch (e) {
+            pushEvent({ type: "error", error: e });
+          }
+          return;
+        }
+
+        // 收集引用来源（networkSearchInfoList）
+        const blocks = Array.isArray(p.blocks) ? p.blocks : [];
+        for (const b of blocks) {
+          const ref = b?.reference || null;
+          const list = ref?.networkSearchInfoList || p.reference?.networkSearchInfoList;
+          if (Array.isArray(list)) {
+            for (const item of list) {
+              if (!item || typeof item !== "object") continue;
+              const url = item.url || item.link || "";
+              if (url && seenCitationUrls.has(url)) continue;
+              if (url) seenCitationUrls.add(url);
+              citations.push({
+                index: item.index ?? (citations.length + 1),
+                title: item.title || item.name || "",
+                url,
+                siteName: item.siteName || item.site || item.source || "",
+              });
+            }
+          }
+        }
+
+        // 非正文流（tool / compaction / lifecycle）不产出文本，但 lifecycle final 代表整轮正常结束
+        const stream = p.stream || "";
+        if (stream === "lifecycle" && p.phase === "final") {
+          sawLifecycleFinal = true;
+          pushEvent({ type: "done" });
+          return;
+        }
+
+        // 遍历 blocks 产出 reasoning / content 增量（保持数组顺序）
+        for (let i = 0; i < blocks.length; i++) {
+          const b = blocks[i] || {};
+          const bt = String(b.blockType || "");
+          if (isReasonBlockType(bt)) {
+            const key = b.blockId || b.executionCode || `${bt}_${i}`;
+            let rec = reasoningBlocks.get(key);
+            if (!rec) { rec = { text: "", seenIndexes: new Set() }; reasoningBlocks.set(key, rec); }
+            if (b.phase === "update") {
+              const delta = typeof b.deltaContent?.content === "string" ? b.deltaContent.content : (typeof b.deltaContent === "string" ? b.deltaContent : "");
+              const idxKey = typeof b.index === "number" ? b.index : null;
+              if (delta && !rec.finalized && !(idxKey !== null && rec.seenIndexes.has(idxKey))) {
+                if (idxKey !== null) rec.seenIndexes.add(idxKey);
+                rec.text += delta;
+                pushEvent({ type: "reasoning", text: delta, sessionId: sid });
+              }
+            } else if (b.phase === "final") {
+              rec.finalized = true;
+              const full = typeof b.fullContent === "string" ? b.fullContent : "";
+              if (full && full.startsWith(rec.text) && full.length > rec.text.length) {
+                const extra = full.slice(rec.text.length);
+                rec.text = full;
+                pushEvent({ type: "reasoning", text: extra, sessionId: sid });
+              }
+            }
+            continue;
+          }
+          if (isContentBlockType(bt) && (!stream || stream === "assistant")) {
+            const key = b.blockId || b.executionCode || `${bt}_${p.messageId || i}`;
+            let rec = contentBlocks.get(key);
+            if (!rec) {
+              rec = { text: "", seenIndexes: new Set(), stream: stream || "assistant", finalized: false };
+              contentBlocks.set(key, rec);
+            }
+            if (b.phase === "update") {
+              const delta = typeof b.deltaContent?.content === "string" ? b.deltaContent.content : (typeof b.deltaContent === "string" ? b.deltaContent : "");
+              const idxKey = typeof b.index === "number" ? b.index : null;
+              if (delta && !rec.finalized && !(idxKey !== null && rec.seenIndexes.has(idxKey))) {
+                if (idxKey !== null) rec.seenIndexes.add(idxKey);
+                rec.text += delta;
+                pushEvent({ type: "content", blockKey: key, text: delta, sessionId: sid });
+              }
+            } else if (b.phase === "final") {
+              rec.finalized = true;
+              const full = typeof b.fullContent === "string" ? b.fullContent : "";
+              if (full && full.startsWith(rec.text) && full.length > rec.text.length) {
+                const extra = full.slice(rec.text.length);
+                rec.text = full;
+                pushEvent({ type: "content", blockKey: key, text: extra, sessionId: sid });
+              }
+            }
+          }
+        }
+
+        // 若 payload 直接在顶层带 text（兼容特殊帧），无 blocks 时兜底
+        if (!blocks.length && stream === "assistant" && p.phase === "update" && typeof p.text === "string" && p.text) {
+          pushEvent({ type: "content", blockKey: "__top_text__", text: p.text, sessionId: sid });
+        }
       };
 
-      let res = await send();
-      // 认证失败 → 重铸重试一次
-      if (res.status === 401 || res.status === 403) {
-        this.tokens.invalidate();
-        res = await send();
-      }
-      const ct = res.headers.get("content-type") || "";
-      if (!res.ok || !ct.includes("event-stream")) {
-        const text = await res.text().catch(() => "");
-        let json = null;
-        try { json = JSON.parse(text); } catch { /* 非 JSON */ }
-        if (json && json.success === false && AUTH_ERR_RE.test(json.message || "")) {
-          this.tokens.invalidate();
-          res = await send(); // 最后一次
-          if (!res.ok || !(res.headers.get("content-type") || "").includes("event-stream")) {
-            const t2 = await res.text().catch(() => "");
-            throw new UpstreamError(`上游对话失败：${t2.slice(0, 300) || `HTTP ${res.status}`}`, { status: 502 });
+      const onClose = (ev) => {
+        if (finished) return;
+        pushEvent({ type: "close", code: ev.code, reason: ev.reason || "" });
+      };
+      const onError = (ev) => {
+        if (finished) return;
+        pushEvent({ type: "close", code: 1006, reason: ev.message || "WebSocket error" });
+      };
+      ws.addEventListener("message", onMessage);
+      ws.addEventListener("close", onClose);
+      ws.addEventListener("error", onError);
+
+      const built = this._buildSendFrame({ model, think, message, sessionId: sid, webSearch, images, deviceId });
+      tid = built.tid;
+      ws.send(built.frame);
+
+      // 3. 消费事件队列
+      let pendingSegmentPrefix = false; // 新正文段开始前需补 \n\n 分隔（官方 qr 语义）
+      let lastBlockKey = null;
+      // 当 emitBody=false（中间分段投喂）或单轮 prefill 较慢时，每 20s 推一个内部心跳唤醒队列，防止上层 3 分钟 idle 误杀长 prefill
+      const keepAliveTimer = setInterval(() => {
+        pushEvent({ type: "keepalive" });
+      }, 20000);
+      keepAliveTimer?.unref?.();
+      try {
+      while (true) {
+        if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+        if (!queue.length) {
+          await new Promise((r) => { wake = r; });
+        }
+        const item = queue.shift();
+        if (!item) continue;
+
+        if (item.type === "keepalive") {
+          yield { data: { sessionId: sid || undefined, flowResult: {} }, _gw: { progress: true } };
+          continue;
+        }
+        if (item.type === "abort") {
+          throw (signal?.reason || new Error("请求已取消"));
+        }
+        if (item.type === "idle-timeout") {
+          if (emittedAny) {
+            return { incomplete: true, sessionId: sid, emittedAny, error: `上游流空闲超时（${this.idleTimeoutMs}ms 无响应，未收到 lifecycle final）` };
           }
-        } else {
-          throw new UpstreamError(`上游对话失败：${(json && json.message) || text.slice(0, 300) || `HTTP ${res.status}`}`, { status: res.status >= 500 ? 502 : 400, upstream: json });
+          throw new UpstreamError(`上游响应超时（${this.idleTimeoutMs}ms 未收到完整响应）`, { status: 504 });
+        }
+        if (item.type === "error") {
+          throw item.error;
+        }
+        if (item.type === "close") {
+          if (emittedAny) {
+            return { incomplete: true, sessionId: sid, emittedAny, error: `上游 WebSocket 提前断开（code=${item.code} ${item.reason}，未收到 lifecycle final）` };
+          }
+          throw new UpstreamError(`上游 WebSocket 提前断开（code=${item.code} ${item.reason}）`, { status: 502 });
+        }
+        if (item.type === "reasoning") {
+          if (!emitBody) {
+            yield { data: { sessionId: sid || undefined, flowResult: {} }, _gw: { progress: true } };
+            continue;
+          }
+          if (emitBody) {
+            emittedAny = true;
+            yield {
+              data: {
+                sessionId: item.sessionId || sid || undefined,
+                flowResult: { modelType: model, reasoningContent: item.text },
+              },
+              _gw: { sawStop: false, incomplete: false, lastEventId: null },
+            };
+          }
+          continue;
+        }
+        if (item.type === "content") {
+          if (!emitBody) {
+            yield { data: { sessionId: sid || undefined, flowResult: {} }, _gw: { progress: true } }; // 进度心跳，不含正文
+            continue;
+          }
+          let out = item.text;
+          if (lastBlockKey !== item.blockKey) {
+            // 新的正文段开始：对齐官方 qr()，前段非空且两段之间无换行时插入 \n\n
+            if (prevEmittedContentTotal && !prevEmittedContentTotal.endsWith("\n") && !out.startsWith("\n")) {
+              out = "\n\n" + out;
+              prevEmittedContentTotal += "\n\n";
+            }
+            lastBlockKey = item.blockKey;
+          }
+          void pendingSegmentPrefix;
+          prevEmittedContentTotal += item.text;
+          emittedAny = true;
+          yield {
+            data: {
+              sessionId: item.sessionId || sid || undefined,
+              flowResult: {
+                modelType: model,
+                outContent: out,
+                ...(citations.length && !citationsEmitted ? { networkSearchInfoList: (citationsEmitted = true, citations) } : {}),
+              },
+            },
+            _gw: { sawStop: false, incomplete: false, lastEventId: null },
+          };
+          continue;
+        }
+        if (item.type === "done") {
+          // 若整轮没有任何正文/思考增量但正常 lifecycle final（例如模型返回空文本）：也产出 stop 帧让上层正常结束
+          break;
         }
       }
 
-      // 解析 SSE
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      let first = true;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
-        buf = parts.pop();
-        for (const part of parts) {
-          const dl = part.split("\n").find((l) => l.startsWith("data:"));
-          if (!dl) continue;
-          let ev;
-          try { ev = JSON.parse(dl.slice(5)); } catch { continue; }
-          if (!ev || ev.success === false) {
-            throw new UpstreamError(`上游返回错误：${(ev && ev.message) || "unknown"}`, { upstream: ev });
-          }
-          // 首个事件到达 = 服务端已将当前模型绑定到本 dialogue，可释放模型锁
-          if (first) { rel(); first = false; }
-          yield ev;
-        }
+      } finally {
+        if (keepAliveTimer) clearInterval(keepAliveTimer);
       }
-      rel();
+      if (sawLifecycleFinal) {
+        return { sessionId: sid, emittedAny, incomplete: false, error: null };
+      }
+      return { sessionId: sid, emittedAny, incomplete: true, error: "上游流提前结束（未收到 lifecycle final）" };
     } finally {
-      rel();
+      cleanup();
     }
   }
+}
+
+/** 与官方前端 qr(e) 完全一致的多段正文合并算法 */
+export function mergeSegmentsLikeOfficial(segments) {
+  let t = "";
+  for (const n of segments) {
+    if (!t) { t = n; continue; }
+    const s = t.trimEnd();
+    if (s.length >= 20 && typeof n === "string" && n.trimEnd().startsWith(s)) {
+      t = n;
+      continue;
+    }
+    const needNl = /\n\s*\n\s*$/.test(t) || /^\s*\n/.test(n);
+    t += (needNl ? n : "\n\n" + n);
+  }
+  return t;
 }

@@ -1,0 +1,397 @@
+{
+  "name": "真实会话-parallel-tool-calls-01",
+  "source": "desensitized-session:2026-11-13T07-29-09-135Z-chatcmpl-139-fa6fde28.json",
+  "category": "parallel-tool-calls",
+  "model": "blian_qwen38_max",
+  "think": false,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "AgentSpawn",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "AgentSendInput",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "AgentControl",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "AgentWait",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "ExecCommand",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Glob",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Grep",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Read",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Edit",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Write",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Delete",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "WebFetch",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "WebSearch",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "Skill",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "GetToolSpec",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "view_image",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "analyze_image",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "GenOfficeFile",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "WriteStdin",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "ExecControl",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "AgentList",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "AskUserQuestion",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_goal",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "create_goal",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "update_goal",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "OpenBitFunControl",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "DesktopCard",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "PublishAppearance",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "acp__claude-code__prompt",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "acp__opencode__prompt",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "CallDeferredTool",
+        "description": "脱敏回放工具定义（参数按对象透传校验）",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": true
+        }
+      }
+    }
+  ],
+  "rounds": [
+    {
+      "kind": "initial",
+      "out": "我直接动手查，先看当前状态和你上次命令执行后的结果。\n\n<tool_call>\n{\"name\": \"ExecCommand\", \"arguments\": {\"cmd\": \"echo \\\"=== 进程 ===\\\"; pgrep -fl \\\"uSmartView.app/Contents/MacOS/uSmartView\\\" | head -5; echo \\\"=== 黄金副本是否存在 ===\\\"; ls -la ~/Documents/uSmartView-recovery/config-good-default 2>&1 | head -5; echo \\\"=== 当前 config 目录 ===\\\"; G=\\\"/Users/fixture/Library/Group Containers/5M6234DYMA.uSmartViewNew\\\"; ls -la \\\"$G\\\" 2>&1 | head -15; echo \\\"=== config 文件数 ===\\\"; ls \\\"$G/config\\\" 2>/dev/null | wc -l\", \"yield_time_ms\": 30000}}\n</tool_call>\n<tool_call>\n{\"name\": \"ExecCommand\", \"arguments\": {\"cmd\": \"echo \\\"=== 最近崩溃报告 ===\\\"; ls -lat ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i usmart | head -8; echo \\\"=== 崩溃目录权限 ===\\\"; ls -la ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -3\", \"yield_time_ms\": 30000}}\n</tool_call>",
+      "reasoning": "用户说 uSmartView 又崩溃后闪退了，执行了我给的命令还是闪退。让我梳理一下情况：\n\n1. 上次我给的恢复命令是：\n```\nrm -rf ~/Library/Group\\ Containers/5M6234DYMA.uSmartViewNew/config && cp -a ~/Documents/uSmartView-recovery/config-good-default ~/Library/Group\\ Containers/5M6234DYMA.uSmartViewNew/config && open -a /Applications/uSmartView.app\n```\n\n2. 用户说执行了还是闪退。\n\n我需要实际动手排查，而不是继续给命令。用户之前明确说了期望：\"直接动手、验证、给可用结果，不要只讲步骤\"。\n\n让我直接开始执行诊断。首先要看：\n- 当前进程状态\n- 当前 config 目录状态\n- 崩溃日志\n- 上次保存的黄金副本是否还在\n\n我应该先做一轮快速诊断，看看命令执行后的状态。",
+      "finishReason": "stop",
+      "pieceSize": 13
+    }
+  ],
+  "expect": {
+    "forbidContentSubstrings": [
+      "</thinking>"
+    ],
+    "maxToolCalls": 16,
+    "category": "parallel-tool-calls"
+  }
+}

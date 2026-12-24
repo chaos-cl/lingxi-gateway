@@ -16,11 +16,14 @@
  *   E. 上游真截断（参数不可恢复，验证降级行为不劣化）
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 import { createGateway, __internals } from "../gateway/app.mjs";
 
-createGateway({ dataDir: path.join(path.dirname(url.fileURLToPath(import.meta.url)), ".tmp-selftest"), adminToken: "selftest" });
+const TMP_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "lx-real-failures-"));
+process.on("exit", () => { try { fs.rmSync(TMP_DATA_DIR, { recursive: true, force: true }); } catch { /* ignore */ } });
+createGateway({ dataDir: TMP_DATA_DIR, sessionLog: false, adminToken: "selftest" });
 const { parseToolCallBlock, ToolCallExtractor } = __internals;
 if (!parseToolCallBlock || !ToolCallExtractor) {
   console.error("无法取得解析器（__internals 未填充）");
@@ -82,9 +85,8 @@ console.log("\n=== A3. 双开标签且 Bash 被上游截断（块内 JSON 不平
   const raw = read("failed-1793706564258.txt"); // \n{sc}\n<tool_call>\n{Bash...流在 PYEOF 处被切
   const c = callsOf(runClosed(raw));
   ok(c.length >= 1 && c[0]?.function.name === "mcp__dosbox__screen_capture", "至少抢救出第 1 个完整调用", c.map((x) => x.function.name).join(","));
-  // 截断的 Bash 最多按「空参数骨架」补发（与 flush 截断路径同一哲学：保循环、绝不携带半截 payload）
   const bash = c.find((x) => x.function.name === "Bash");
-  ok(!bash || bash.function.arguments === "{}", "截断的 Bash 不伪造参数（至多空骨架）", bash?.function.arguments?.slice(0, 40));
+  ok(!bash, "截断的 Bash 绝不伪造 {} 空参数调用", bash?.function.arguments?.slice(0, 40));
 }
 
 /* ============ B. Windows 裸反斜杠路径 ============ */
@@ -139,14 +141,14 @@ console.log("\n=== C2. parseXmlParams 最后一个参数不得粘闭合标签残
 
 /* ============ E. 上游真截断：降级行为不劣化 ============ */
 
-console.log("\n=== E1. 真截断（模型在 cmd 字符串内复述旧输出，流中断）→ 空参数补发保循环 ===");
+console.log("\n=== E1. 真截断（模型在 cmd 字符串内复述旧输出，流中断）→ 降级说明且不伪造 {} ===");
 {
   for (const f of ["failed-1793727866593.txt", "failed-1793727900166.txt", "failed-1793374357529.txt", "failed-1793631273491.txt", "failed-1793716091210.trunc"]) {
     if (!fs.existsSync(path.join(FIXTURES, f))) continue;
     const raw = read(f);
     const ev = runTruncated(raw);
     const c = callsOf(ev);
-    ok(c.length === 1 && c[0].function.arguments === "{}", `${f}: 补发空参数调用`, c.map((x) => x.function.name + x.function.arguments).join(","));
+    ok(c.length === 0, `${f}: 真截断不伪造空参数调用（避免缺参死循环）`, c.map((x) => x.function.name + x.function.arguments).join(","));
     ok(textOf(ev).includes("[网关]"), `${f}: 附带原因提示`, "");
   }
 }

@@ -14,44 +14,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createGateway } from "../gateway/app.mjs";
+import { Mock139Server } from "./helpers/mock-139-server.mjs";
 
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lx-e2e-"));
 fs.writeFileSync(path.join(DATA, "credentials.json"), JSON.stringify({ sid: "stub", cookie: "stub" }));
 
-/* ---------- 打桩上游 ---------- */
+/* ---------- 打桩上游（本地 Mock139Server：HTTP 铸造/云盘 + 真实 WSS 对话） ---------- */
 const realFetch = globalThis.fetch;
-const TOKEN = `s|t|u|${Date.now() + 20 * 864e5}|x`;
-const MINT = JSON.stringify({ code: "S_OK", var: { data: { data: { account: "hy0IKoxN1yEPxtbISORRpw==", token: TOKEN, userDomainId: "9" } } } });
+const mock = await new Mock139Server().start();
 
-let script = [];       // 每次 /chat/v2/add 依次取一条输出文本
+let script = [];
 let chatCalls = 0;
 let seenDialogues = [];
-let seenAttachments = []; // chat/v2/add 的 attachment/command（视觉用例断言）
+let seenAttachments = [];
 
-globalThis.fetch = async (url, init = {}) => {
-  const u = String(url);
-  if (u.includes("queryUserToken")) return new Response(MINT, { headers: { "content-type": "application/json" } });
-  if (u.includes("/chat/config")) return new Response(JSON.stringify({ success: true }), { headers: { "content-type": "application/json" } });
-  if (u.includes("/hcy/file/create")) {
-    const body = JSON.parse(init.body || "{}");
-    if (body.type === "folder") return new Response(JSON.stringify({ code: "0000", data: { fileId: "dir-" + body.name, exist: true } }), { headers: { "content-type": "application/json" } });
-    return new Response(JSON.stringify({ code: "0000", data: { fileId: "img-stub-1", parentFileId: "dir-本地上传", fileName: body.name, exist: true } }), { headers: { "content-type": "application/json" } });
-  }
-  if (u.includes("/hcy/file/complete")) return new Response(JSON.stringify({ code: "0000", data: { fileId: "img-stub-1", parentFileId: "dir-本地上传", fileName: "x.png" } }), { headers: { "content-type": "application/json" } });
-  if (u.includes("/chat/v2/add")) {
-    const body = JSON.parse(init.body || "{}");
-    seenDialogues.push(body.dialogueInput?.dialogue || "");
-    seenAttachments.push({ attachment: body.dialogueInput?.attachment, command: body.dialogueInput?.command });
-    const entry = script[Math.min(chatCalls++, script.length - 1)] ?? "";
-    const r = typeof entry === "object" ? entry : { outContent: entry };
-    const sse = `data: ${JSON.stringify({ success: true, data: { sessionId: "s", flowResult: { outContent: r.outContent || "", reasoningContent: r.reasoningContent || "" } } })}\n\n`
-      + `data: ${JSON.stringify({ success: true, data: { flowResult: { outContent: "", finishReason: "stop" } } })}\n\n`;
-    return new Response(sse, { headers: { "content-type": "text/event-stream" } });
-  }
-  return realFetch(url, init);
-};
+const gw0Opts = { aiBaseUrl: mock.aiBaseUrl, wsUrl: mock.wsBaseUrl, mcloudBaseUrl: mock.mcloudBaseUrl, mintUrl: mock.mintUrl };
 
-const gw = createGateway({ port: 0, dataDir: DATA, adminToken: "t" });
+const gw = createGateway({ port: 0, dataDir: DATA, adminToken: "t", includeUsage: true, ...gw0Opts }); // includeUsage:true 保持本文件旧有用量断言兼容
 const PORT = await gw.start();
 
 const TOOLS = [
@@ -93,7 +72,17 @@ async function ask(stream, { messages, tools = TOOLS } = {}) {
 
 let pass = 0, fail = 0;
 const ok = (c, m, extra = "") => { c ? (pass++, console.log(`  ✓ ${m}`)) : (fail++, console.log(`  ✗ ${m}${extra ? " → " + extra : ""}`)); };
-const setScript = (arr) => { script = arr; chatCalls = 0; seenDialogues = []; seenAttachments = []; };
+const setScript = (arr) => {
+  script = arr; chatCalls = 0; seenDialogues = []; seenAttachments = [];
+  mock.chatScripts = [];
+  mock.scriptResolver = (rec) => {
+    const entry = script[Math.min(chatCalls++, script.length - 1)] ?? "";
+    const r = typeof entry === "object" ? entry : { outContent: entry };
+    seenDialogues.push(rec.dialogue);
+    seenAttachments.push({ attachments: rec.attachments });
+    return { text: r.outContent || "", reasoning: r.reasoningContent || "", finishReason: "stop", pieceSize: 17 };
+  };
+};
 
 for (const stream of [false, true]) {
   const tag = stream ? "流式" : "非流式";
@@ -108,14 +97,14 @@ for (const stream of [false, true]) {
     ok(o.finish === "tool_calls", "finish_reason=tool_calls", o.finish);
   }
 
-  console.log(`\n=== B. JSON 截断 → 空参数补发（${tag}） ===`);
+  console.log(`\n=== B. JSON 截断 → 降级说明不伪造 {}（${tag}） ===`);
   setScript(['明白了。\n<tool_call>\n{"name": "Write", "arguments": {"payload": "+++ /big.html\\n<div class=\\"a']);
   {
     const o = await ask(stream);
-    ok(o.calls.length === 1 && o.calls[0].function.name === "Write", "补发 Write 空参数调用", `got ${o.calls.length}`);
-    ok(o.calls[0]?.function.arguments === "{}", "不携带半截 payload", o.calls[0]?.function.arguments);
-    ok(o.text.includes("[网关]"), "正文有原因说明");
-    ok(o.finish === "tool_calls", "finish_reason=tool_calls（循环不中断）", o.finish);
+    ok(o.calls.length === 0, "截断时不伪造 Write 空参数调用", `got ${o.calls.length}`);
+    ok(!o.text.includes("arguments"), "不携带半截 payload 进正文", o.text);
+    ok(o.text.includes("[网关]"), "正文有明确原因说明");
+    ok(o.finish === "stop", "无工具调用时 finish_reason=stop", o.finish);
   }
 
   console.log(`\n=== C. 畸形工具名归一（${tag}） ===`);
@@ -154,7 +143,7 @@ for (const stream of [false, true]) {
     { outContent: "光线追踪器，包含以下模块：\n1. 视界渲染\n2. 光子环\n3. 吸积盘。" },
   ]);
   {
-    const o = await ask(stream);
+    const o = await ask(stream, { tools: null }); // 纯文本无 tools 时才启用标点启发式续写
     ok(seenDialogues.length === 2, "检测到截断并自动续写（第二次上游请求）", `实际 ${seenDialogues.length} 次`);
     ok(seenDialogues[1]?.includes("从中断处直接继续"), "续写请求携带截断续写指令");
     ok(seenDialogues[1]?.includes("Schwarzschild 黑洞"), "指令携带截断点原文", (seenDialogues[1] || "").slice(-120));
@@ -190,7 +179,7 @@ for (const stream of [false, true]) {
     ok(sessRec.toolCalls?.[0]?.function?.name === "Write", "最终 tool_calls 入档", sessRec.toolCalls?.[0]?.function?.name);
     ok(sessRec.usage?.total_tokens > 0, "usage 入档", JSON.stringify(sessRec.usage?.total_tokens));
   }
-  console.log(`\n=== H. 工具调用截断 + 续写仍截断 → 回退空参数补发（${tag}） ===`);
+  console.log(`\n=== H. 工具调用截断 + 续写仍截断 → 降级说明不伪造 {}（${tag}） ===`);
   setScript([
     '<tool_call>\n{"name": "Write", "arguments": {"file_path": "/a.md", "payload": "AAA',
     'BBB',
@@ -201,7 +190,7 @@ for (const stream of [false, true]) {
     let leaked = false;
     for (const c of o.calls) { try { const a = JSON.parse(c.function.arguments); if (typeof a?.payload === "string" && /AAA|BBB/.test(a.payload)) leaked = true; } catch { /* 非法参数不算泄漏 */ } }
     ok(!leaked, "绝不携带半截 payload", "");
-    ok(o.calls.length >= 1 && o.calls[0].function.name === "Write", "补发空参数调用保住循环", o.calls.map((c) => c.function.name).join(","));
+    ok(o.calls.length === 0 && o.text.includes("Write"), "修复失败不伪造空参数调用，但正文明确提及 Write", o.calls.map((c) => c.function.name).join(","));
   }
   console.log(`\n=== I. 视觉：image_url → 云盘上传 → attachment（${tag}） ===`);
   setScript(["图片里是一个红色圆和一个绿色方框。"]);
@@ -212,11 +201,11 @@ for (const stream of [false, true]) {
       tools: null,
     });
     const att = seenAttachments.at(-1);
-    ok(att?.attachment?.attachmentTypeList?.[0] === 3, "attachmentTypeList=[3]", JSON.stringify(att?.attachment));
-    ok(att?.attachment?.fileList?.[0]?.fileId === "img-stub-1", "fileList 引用上传 fileId", JSON.stringify(att?.attachment?.fileList));
-    ok(String(att?.attachment?.fileList?.[0]?.name).endsWith(".png"), "图片名带扩展名", att?.attachment?.fileList?.[0]?.name);
-    ok(att?.attachment?.fileList?.[0]?.size > 0, "图片 size 入档", String(att?.attachment?.fileList?.[0]?.size));
-    ok(att?.command?.command === "036" && att?.command?.subCommand === "036006", "command=036/036006", JSON.stringify(att?.command));
+    const items = att?.attachments || [];
+    ok(items.length === 1 && items[0].kind === "image" && items[0].fileType === "image", "WSS attachments 含 1 个 kind=image 项", JSON.stringify(items));
+    ok(typeof items[0]?.attachmentId === "string" && items[0].attachmentId.length > 0, "attachmentId 引用云盘 fileId", JSON.stringify(items));
+    ok(String(items[0]?.name).endsWith(".png"), "图片名带扩展名", items[0]?.name);
+    ok(items[0]?.fileSize > 0 && items[0]?.size > 0, "图片 size 入档", String(items[0]?.fileSize));
     ok(seenDialogues.at(-1) === "图片里有什么？", "对话文本干净（图片不污染正文）", JSON.stringify(seenDialogues.at(-1)));
     ok(o.finish === "stop", "正常收尾", o.finish);
   }
@@ -225,12 +214,12 @@ for (const stream of [false, true]) {
   {
     await ask(stream, { tools: null });
     const att = seenAttachments.at(-1);
-    ok(!att?.attachment?.fileList?.length, "attachment 无 fileList", JSON.stringify(att?.attachment));
-    ok(!att?.command, "command 为 null", JSON.stringify(att?.command));
+    ok(Array.isArray(att?.attachments) && att.attachments.length === 0, "WSS attachments 为空数组", JSON.stringify(att?.attachments));
   }
 }
 
 await gw.stop();
+await mock.stop();
 fs.rmSync(DATA, { recursive: true, force: true });
 console.log(`\n===== ${pass} 通过 / ${fail} 失败 =====`);
 process.exit(fail ? 1 : 0);

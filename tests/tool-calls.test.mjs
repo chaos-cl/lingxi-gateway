@@ -69,13 +69,13 @@ console.log("\n=== 2. <invoke> 方言（未闭合 + 大段代码参数） ===");
   ok(!textOf(ev).includes("<invoke"), "正文无协议残留");
 }
 
-console.log("\n=== 3. JSON 被上游截断（补发空参数调用，保住 agent 循环） ===");
+console.log("\n=== 3. JSON 被上游截断（明确降级提示，禁止伪造空参数 {}） ===");
 {
   const ev = run(S_JSON_TRUNCATED);
   const t = textOf(ev);
   const c = callsOf(ev);
-  ok(c.length === 1 && c[0].function.name === "Write", "补发 Write 空参数调用", `got ${c.length}`);
-  ok(c[0]?.function.arguments === "{}", "绝不携带半截 payload（避免写坏文件）", c[0]?.function.arguments);
+  ok(c.length === 0, "截断块不伪造 Write 空参数调用（避免缺必填参数报错死循环）", `got ${c.length}`);
+  ok(!t.includes('"arguments"') && !t.includes("<tool_call>"), "绝不携带半截 payload 或协议标签（避免写坏文件）");
   ok(t.includes("[网关]") && t.includes("Write"), "提示里带工具名与原因", t.slice(0, 50));
   ok(!t.includes('"arguments"') && !t.includes("<tool_call>"), "正文无原始协议泄漏");
 }
@@ -165,8 +165,8 @@ console.log("\n=== 15. JSON 头 + XML 结尾的杂交体（线上真实样本）
   // 原文只有 53 字符：{"name": "CallDeferredTool",\n</parameter>\n</invoke>
   const ev = run('<tool_call>\n{"name": "CallDeferredTool",\n</parameter>\n</invoke>\n</tool_call>');
   const c = callsOf(ev);
-  ok(c.length === 1 && c[0].function.name === "CallDeferredTool", "识别出工具名并补发调用", JSON.stringify(c.map((x) => x.function.name)));
-  ok(c[0]?.function.arguments === "{}", "参数为空（交给客户端校验后让模型重试）");
+  ok(c.length === 0, "JSON 头+XML 尾杂交坏块不伪造空参数调用", JSON.stringify(c.map((x) => x.function.name)));
+  ok(textOf(ev).includes("CallDeferredTool"), "降级说明中保留工具名 CallDeferredTool");
   ok(textOf(ev).includes("格式不完整"), "附带原因说明");
 }
 
@@ -214,7 +214,7 @@ console.log("\n=== 17. 字符串未闭合（真截断）不得补全 ===");
 {
   const raw = '<tool_call>\n{"name": "Write", "arguments": {"payload": "+++ /a.html\\n<div class=\\"x';
   const c = callsOf(run(raw));
-  ok(c.length === 1 && c[0].function.arguments === "{}", "只补发空参数调用，不伪造半截内容", c[0]?.function.arguments);
+  ok(c.length === 0, "字符串未闭合真截断不伪造空参数调用、不伪造半截内容", JSON.stringify(c));
 }
 
 console.log("\n=== 18. 裸 JSON（模型不加 <tool_call> 直接吐 JSON，线上真实形态） ===");
@@ -414,8 +414,8 @@ console.log("\n=== 25. Windows 真实坏块样本回归（非法转义 / 多 JSO
   const ex4 = new ToolCallExtractor(allowed4);
   const ev4 = [...ex4.feed(s4), ...ex4.flush()];
   const c4 = callsOf(ev4);
-  ok(c4.length === 2 && c4[0].function.name === "mcp__dosbox__screen_capture" && c4[1].function.name === "Bash", "样本④ 块内两调用都找回（先裸 JSON 后嵌套开标签）", c0(ev4));
-  ok(argsOf(c4[0]).constructor === Object && Object.keys(argsOf(c4[0])).length === 0, "无参工具的合法空参保留");
+  ok(c4.length === 1 && c4[0].function.name === "mcp__dosbox__screen_capture", "样本④ 块内完整的第 1 个裸 JSON 调用找回（真实空参 {} 保留）", c0(ev4));
+  ok(!textOf(ev4).includes('"command"') && textOf(ev4).includes("Bash"), "第 2 个真截断的 Bash 不伪造空参，转为明确截断说明", JSON.stringify(textOf(ev4).slice(0, 60)));
   ok(!textOf(ev4).includes("screen_capture"), "无正文泄漏", JSON.stringify(textOf(ev4)));
 
   // 样本⑤：杂交方言 <parameter=ExecCommand></parameter><parameter=arguments>{…}</parameter></function>
@@ -429,7 +429,7 @@ console.log("\n=== 25. Windows 真实坏块样本回归（非法转义 / 多 JSO
   const ex6 = new ToolCallExtractor(["Bash"]);
   const ev6 = [...ex6.feed(s6), ...ex6.flush()];
   const c6 = callsOf(ev6);
-  ok(c6.length === 1 && c6[0].function.name === "Bash" && c6[0].function.arguments === "{}", "样本⑥ 裸 JSON 解析失败 → 空参数补发（不再丢调用）", c0(ev6));
+  ok(c6.length === 0 && textOf(ev6).includes("Bash"), "样本⑥ 裸 JSON 解析失败 → 明确降级说明且不伪造 {}（不泄漏原文）", c0(ev6));
   ok(textOf(ev6).includes("[网关]"), "附带原因说明");
   ok(!textOf(ev6).includes('"name": "Bash"'), "原始 JSON 不泄漏", JSON.stringify(textOf(ev6).slice(0, 60)));
 
@@ -437,7 +437,7 @@ console.log("\n=== 25. Windows 真实坏块样本回归（非法转义 / 多 JSO
   const s7 = '{"name": "Bash", "arguments": {"command": "TOKEN=$(cat /c/xx); curl -s -m 5 http://127.0.0.1:838';
   const ex7 = new ToolCallExtractor(["Bash"]);
   const ev7 = [...ex7.feed(s7), ...ex7.flush()];
-  ok(callsOf(ev7).length === 1 && textOf(ev7).includes("被截断"), "单体截断维持提示文案", JSON.stringify(textOf(ev7).slice(0, 40)));
+  ok(callsOf(ev7).length === 0 && textOf(ev7).includes("被截断"), "单体截断维持提示文案且不伪造 {} 调用", JSON.stringify(textOf(ev7).slice(0, 40)));
 }
 
 console.log(`\n===== ${pass} 通过 / ${fail} 失败 =====`);

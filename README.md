@@ -25,7 +25,7 @@ OpenBitFun / OpenAI SDK / Claude Code / Cherry Studio …
 | 🔌 **OpenAI 全兼容** | `/v1/models`、`/v1/chat/completions`（流式 / 非流式），任意支持自定义 Base URL 的客户端直接接入 |
 | 🧠 **深度思考** | 自动归一化 `enable_thinking` / `thinking:{type}` / `reasoning_effort` 三种客户端风格，思考流映射为 `delta.reasoning_content` |
 | 🛠 **工具调用（function calling）** | 139 上游无原生支持 → 网关以 qwen HERMES 文本协议模拟，含流式状态机（跨 chunk 标签、未转义引号抢救、多余闭合标签剥离），Agent 场景可直接跑 |
-| 🖼 **视觉（图片识别）** | OpenAI 标准视觉格式（`image_url`，data:base64 / https）→ 图片自动传 139 云盘（sha256 去重+秒传）→ `attachment` 附件送达模型；qwen3.8-Max 原生多模态直接识图 |
+| 🖼 **视觉（图片识别）** | OpenAI 标准视觉格式（`image_url`，data:base64 / https）→ 图片自动传 139 云盘（sha256 去重+秒传）→ WSS `attachments` 附件送达模型；Qwen3.8/3.7/3.6/3.5 五款 800k 模型均已识图实测通过 |
 | 📊 **TPS / 用量上报** | 流式响应无条件携带 `usage` 块，客户端（如 OpenBitFun）可直接显示 token 用量、输出速度与**缓存命中率**（上游不提供计量，网关按前缀复用估算并标记来源） |
 | 👤 **账号连接** | 桌面版内置登录助手：App 内登录 139 邮箱 → 自动读取 httpOnly cookie → 验证铸造 → 保存，**无需手工导出凭据** |
 | ♻️ **自动续期** | Token 约 25 天有效，到期前 1 天自动重铸；支持一键手动续期与会话过期提醒 |
@@ -161,7 +161,7 @@ Base URL 固定为 `http://127.0.0.1:8317/v1`，API Key 任意填（除非在「
 | 模型 | `blian_qwen38_max` / `blian_qwen38_flash` 等（见下表） |
 | 上下文窗口 | qwen 系填 `800000` |
 
-深度思考、TPS 用量、工具调用均已适配，无需额外配置。
+深度思考与工具调用开箱即用。注意：为兼容 OpenAI 官方 `include_usage` 语义，流式 `usage` 末帧（`choices: []`）**默认关闭**；若你的 OpenBitFun 配置未发送 `stream_options.include_usage: true` 导致 TPS/用量不显示，可在 `gateway/config.json`（或桌面数据目录的 `config.json`）中设置 `"includeUsage": true` 后重启网关。
 
 ### OpenAI SDK
 
@@ -195,20 +195,32 @@ export OPENAI_API_KEY=any
 
 ### 可用模型
 
-| 模型 ID | 显示名 | 输入上限 | 深度思考 |
-|---|---|---|---|
-| `blian_qwen38_max` | qwen3.8-Max | 800k 字符 | ✓ |
-| `blian_qwen38_flash` | qwen3.8-Flash | 800k 字符 | ✓ |
-| `blian_qwen37_plus` | qwen3.7-Plus | 800k 字符 | ✓ |
-| `blian_qwen36_plus` | qwen3.6-Plus | 800k 字符 | ✓ |
-| `blian_qwen35_plus` | qwen3.5-Plus | 800k 字符 | ✓ |
-| `huoshan_glm_5_3` | GLM-5.3 | 40k 字符 | 始终思考 |
-| `blian_deepseek_v4_pro` | DeepSeek-V4-Pro | 40k 字符 | ✓ |
-| `blian_deepseek_v4_flash` | DeepSeek-V4-Flash | 40k 字符 | ✓ |
-| `jiutian` | 九天大模型 | 9k 字符 | ✗ |
-| `vlm_huoshan_2_0_lite_thinking_vision` | Seed-2.0-Lite（视觉） | 40k 字符 | ✓ |
+| 模型 ID | 显示名 | 会话预算 (`maxInputLength`) | 多模态 | 深度思考开关 |
+|---|---|---|---|---|
+| `blian_qwen38_max` | Qwen3.8-Max | 800,000 | ✓（实测） | ✓ |
+| `blian_qwen38_flash` | Qwen3.8-Flash（默认） | 800,000 | ✓（实测） | ✓ |
+| `blian_qwen37_plus` | Qwen3.7-Plus | 800,000 | ✓（实测） | ✓ |
+| `blian_qwen36_plus` | Qwen3.6-Plus | 800,000 | ✓（实测） | ✓ |
+| `blian_qwen35_plus` | Qwen3.5-Plus | 800,000 | ✓（实测） | ✓ |
+| `huoshan_deepseek_v4_1_flash` | DeepSeek-V4.1-Flash（新增） | 40,000 | ✓（描述） | ✗ |
+| `huoshan_glm_5_3` | GLM-5.3 | 40,000 | ✗ | 始终思考（不支持开关） |
+| `blian_deepseek_v4_pro` | DeepSeek-V4-Pro | 40,000 | ✗ | ✓ |
+| `blian_deepseek_v4_flash` | DeepSeek-V4-Flash | 40,000 | ✗ | ✓ |
+| `vlm_huoshan_2_0_lite_thinking_vision` | 豆包-2.0-Lite（原 Seed-2.0-Lite 改名） | 40,000 | ✓ | ✓ |
+| `vlm_huoshan_2_0_mini_thinking_vision` | 豆包-2.0-Mini（新增） | 40,000 | ✓（未实测） | ✓ |
+| `moma_glm_5_2` | GLM-5.2（新增） | 40,000 | ✗ | ✓ |
+| `jiutian` | 九天大模型 | 9,000 | ✗ | ✗ |
+
+> **单条 5 万字符硬限制与自动分段**：上游 WSS `chat.send` 单条 `message` 硬上限为 **50,000 字符**（超限报 `01000001 消息内容超过最大长度限制`）。网关会把超 45,000 字符的单轮输入自动切分为多段，在同一 `sessionId` 下顺序投喂，只把末段回答输出给你，因此对上层是透明的。
 
 模型名也接受显示名与常用写法（`glm-5.3`、`qwen3.8-max`、`deepseek-v4-pro` 等）。
+
+**2026-12-24 多模态 + >500k 上下文实测结论**（仅验证上述 5 款 800k Qwen，40k/9k 模型因预算不足排除）：
+- 5 款模型 WSS 带图识图全部实测通过；同一 `sessionId` 累积 **53.5 万字符**后跨期随机暗号召回 **5/5 全部 3/3 全中**且 `compaction=false`（未压缩）。
+- 在 >53.5 万字符会话中继续发新图提问，5 款均成功读出新图数字（需明确把读图问题作为提问主体，避免背景里「只回复 OK」压制上游图片读取工具调用）。
+- 网关单次请求传入 **54.76 万字符 + 图片** 实测：自动拆 13 段在同一 `sessionId` 投喂，首尾暗号全中、识出 `7294`、`finishReason=stop`。注意分段耗时约 5 分钟，调用方超时时间建议设置 ≥10 分钟（流式模式网关会自动发送 `: PING` 保活）。
+
+> **视觉与安全策略提示**：非视觉模型带图默认返回 HTTP 400（可配置 `visionPolicy: "fallback"` 自动切到视觉模型并返回 `x-lingxi-model-fallback` 头）；坏图/SSRF 私网地址/非图片附件默认 HTTP 400 不静默丢图。详细策略与离线自测命令见 [`gateway/README.md`](gateway/README.md#视觉图片识别)。
 
 > 实测 decode 速度（剔除首包耗时）：qwen 系约 **50~90 tok/s**，GLM-5.3 / DeepSeek-V4-Flash 约 **90~150 tok/s**；首包延迟约 3~4.5 秒。
 
@@ -236,14 +248,16 @@ export OPENAI_API_KEY=any
                                               ▼
                       Authorization: Basic base64("mobile:手机号:RCS Token")
                                               ▼
-                                 ai.yun.139.com/api/outer/assistant/*
+                                 wss://ai.yun.139.com/ws/agent/chat（对话）
+                                 https://ai.yun.139.com/api/outer/assistant/*（token 铸造）
+                                 https://personal-kd-njs.yun.139.com/hcy/*（图片上传）
 ```
 
 逆向细节（含抓包与无头验证记录）见 [`139邮箱AI工作台API分析与封装方案.md`](139邮箱AI工作台API分析与封装方案.md)。
 
 ### 两个关键工程问题
 
-**1. 模型是账号级全局状态** — 上游通过 `POST /chat/config` 切换模型，同一账号并发使用不同模型会互相覆盖。网关用互斥锁保护「切模型 → 对话首包」临界区，首包到达后立刻释放。
+**1. 对话走 WSS `chat.send`、按请求指定模型** — 上游已废弃旧 HTTP `POST /chat/v2/add`（仅建空会话并报 `01000001 参数错误`），官方已全面改用 WebSocket `chat.send`（`params.modelCode` 按请求独立指定模型）。网关已迁移到原生 WSS 客户端，不同模型并发互不串状态，也无需调用全局 `/chat/config` 切模型。
 
 **2. 上游无 function calling** — 网关在请求侧把 `tools` 数组渲染为 qwen HERMES 风格的工具说明注入对话；响应侧用流式状态机把模型输出转回标准 `delta.tool_calls`。
 
@@ -358,7 +372,7 @@ node tests/tool-calls.test.mjs
 **开关在调用方那一跳，不在我们这里。** 查证结果：
 
 1. 百炼 OpenAI 兼容接口的流式计量需要调用方设置 `stream_options.include_usage = true`（**默认 false**），否则最后一个数据块不含 `usage` —— 这是百炼侧的开关，调用方是 139 平台，不是本网关；
-2. 139 平台的客户端 API（`/chat/v2/add`）请求体与网页版官方客户端**逐字段一致**（从 4.7MB 前端包中提取比对），**没有请求计量的参数**；36 个前端 chunk 全量扫描零命中 `include_usage`/`stream_options`/`prompt_tokens`/`cached_tokens`/`cache_control`，网页版自身也不显示任何用量信息。
+2. 139 平台的 WSS `chat.send`（及旧 `/chat/v2/add`）请求参数与网页版官方客户端一致，**没有请求计量的参数**；官方前端 chunk 扫描零命中 `include_usage`/`stream_options`/`prompt_tokens`/`cached_tokens`/`cache_control`，网页版自身也不显示任何用量信息。
 
 因此网关按**前缀复用**估算缓存命中：取「与同一会话上一轮请求的最长公共前缀」。百炼的隐式上下文缓存自动开启、无法关闭，机制正是「最长匹配前缀命中」——该前缀即理论上可命中的部分。
 

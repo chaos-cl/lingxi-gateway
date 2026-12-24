@@ -1,7 +1,7 @@
 {
   "name": "lingxi-gateway",
   "productName": "灵犀网关",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "description": "139 邮箱 AI 工作台（灵犀/MClaw）→ OpenAI 兼容网关 · 桌面控制台（连接账号 / 续期 / 调用量统计）",
   "author": "chaos-cl",
   "license": "MIT",
@@ -10,6 +10,10 @@
   "scripts": {
     "start": "electron .",
     "serve": "node gateway/server.mjs",
+    "test": "node --test tests/unit/*.test.mjs tests/integration/*.test.mjs tests/fixtures/*.test.mjs",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:integration": "node --test tests/integration/*.test.mjs",
+    "test:live": "LINGXI_LIVE_TEST=1 node --test tests/live/*.test.mjs",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "build:all": "electron-builder --mac --win",

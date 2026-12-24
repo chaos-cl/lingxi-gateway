@@ -34,8 +34,20 @@ import { loadConfig, GATEWAY_DIR } from "./config.mjs";
 import { TokenManager } from "./token.mjs";
 import { Upstream, UpstreamError, UA } from "./upstream.mjs";
 import { MODELS, resolveModel, openaiModels } from "./models.mjs";
+import { CloudImageUploader, decodeImageInput, findNonImageAttachment, DEFAULT_MAX_IMAGE_BYTES } from "./multimodal.mjs";
 import { recordUsage, setUsageDir } from "./usage.mjs";
 import { createAdminApi } from "./admin.mjs";
+import {
+  ToolCallExtractor as PureToolCallExtractor,
+  ThinkingSplitter as PureThinkingSplitter,
+  parseToolCallBlock as pureParseToolCallBlock,
+  mkToolCall,
+  aliasTarget,
+  adaptCallArgsToSchema,
+  createToolCallNormalizer,
+  toolCallFailure,
+  configureToolParser,
+} from "./tool-parser.mjs";
 
 /** 版本号单一来源：package.json（打包进 asar 后位于 ../package.json，同样可读） */
 function readOwnVersion() {
@@ -47,6 +59,27 @@ function readOwnVersion() {
 }
 
 export const GATEWAY_VERSION = readOwnVersion();
+
+/** 安全写响应：客户端断开、响应已结束或底层 socket 报错时静默返回 false，绝不抛 EPIPE 未捕获异常 */
+export function safeWrite(res, data) {
+  if (!res || res.destroyed || res.writableEnded || !res.writable) return false;
+  try { return res.write(data); } catch { return false; }
+}
+
+/**
+ * 续写重叠去重（纯函数）：计算已有正文 existing 尾部与新续写 next 前缀的最长公共后缀/前缀重叠并剥除。
+ * 从最大窗口向下匹配，避免短后缀假重叠；默认最小匹配窗口 32 字符（覆盖 ≥64 字窗口要求）。
+ */
+export function dedupeContinuation(existing, next, minWindow = 32) {
+  const prev = String(existing || "");
+  const nxt = String(next || "");
+  if (!prev || !nxt) return nxt;
+  const maxK = Math.min(nxt.length, 512);
+  for (let k = maxK; k >= minWindow; k--) {
+    if (prev.endsWith(nxt.slice(0, k))) return nxt.slice(k);
+  }
+  return nxt;
+}
 
 /* ---------------- 凭据 / 配置文件读写 ---------------- */
 
@@ -82,18 +115,39 @@ export function createGateway(opts = {}) {
   const envCfg = loadConfig(dataDir);
   const startedAt = Date.now();
 
+  const includeUsageFromEnv = process.env.GATEWAY_INCLUDE_USAGE;
+  const includeUsageDefault =
+    opts.includeUsage !== undefined ? opts.includeUsage === true
+    : includeUsageFromEnv !== undefined ? includeUsageFromEnv === "1" || includeUsageFromEnv.toLowerCase() === "true"
+    : cfgFile.includeUsage !== undefined ? cfgFile.includeUsage === true
+    : false; // 审查门禁要求：默认仅在客户端显式传 stream_options.include_usage=true 时发送 choices:[] 用量帧
   const config = {
     ...envCfg,
     ...(opts.port != null ? { port: Number(opts.port) } : {}), // 0 = 让系统分配空闲端口
+    includeUsage: includeUsageDefault,
   };
 
   // Token 落盘复用：铸造要求 cookie 新鲜、token 却有 ~25 天有效期，存盘后重启无需重新登录
+  const fetchImpl = opts.fetchImpl || ((...args) => globalThis.fetch(...args));
   const tokens = new TokenManager({
     sid: creds.sid || config.sid,
     cookie: creds.cookie || config.cookie,
     cacheFile: path.join(DATA_SUBDIR, "token.json"),
+    mintUrl: opts.mintUrl || config.mintUrl,
+    fetchImpl,
+    mintTimeoutMs: opts.mintTimeoutMs || config.mintTimeoutMs,
   });
-  const upstream = new Upstream(tokens);
+  const upstream = new Upstream(tokens, {
+    aiBaseUrl: opts.aiBaseUrl || config.aiBaseUrl,
+    wsUrl: opts.wsUrl || config.wsUrl || undefined,
+    wsFactory: opts.wsFactory || undefined,
+    fetchImpl,
+    requestTimeoutMs: opts.requestTimeoutMs,
+    connectTimeoutMs: opts.connectTimeoutMs,
+    idleTimeoutMs: opts.upstreamIdleTimeoutMs,
+    pingIntervalMs: opts.upstreamPingIntervalMs,
+    maxSingleMessageChars: opts.maxSingleMessageChars,
+  });
 
   /* ---------------- 视觉支持：OpenAI image_url → 139 云盘 → attachment ----------------
    * 协议来自 webui 实抓（2026-11-07）：
@@ -102,125 +156,32 @@ export function createGateway(opts = {}) {
    *   2. POST /hcy/file/create 建文件条目（sha256 + partInfos）→ data.exist=true 为秒传命中，
    *      直接用 data.fileId；否则拿 data.uploadId + partInfos[].uploadUrl（AWS SigV4 预签名）
    *      PUT 原始字节后 POST /hcy/file/complete
-   *   3. 聊天体：command {command:"036",subCommand:"036006"} + attachment {attachmentTypeList:[3],
-   *      fileList:[{fileId,parentFileId,name,type:"file",size}]}，qwen3.8-Max 等模型原生识图
+   *   3. WSS chat.send 的 params.attachments 携带 kind:"image"、attachmentId=云盘 fileId、
+   *      parentFileId、name、size 等字段（qwen3.8/qwen3.7/qwen3.6/qwen3.5 系列原生识图）
    */
-  const MCLOUD_BASE = "https://personal-kd-njs.yun.139.com";
-  const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
-  // 单次请求随对话送达的图片上限：agent 客户端（如 zcode）会把历史里的所有截图每轮重发，
-  // 上游对超量 fileList 直接报「参数错误」——只保留最近的若干张（最早的截图对当前轮次价值最低）
+  const MCLOUD_BASE = opts.mcloudBaseUrl || config.mcloudBaseUrl || "https://personal-kd-njs.yun.139.com";
+  const IMAGE_MAX_BYTES = opts.imageMaxBytes || DEFAULT_MAX_IMAGE_BYTES;
+  // 单次请求随对话送达的图片上限：agent 客户端会把历史截图每轮重发，上游对超量 fileList 直接报「参数错误」
   const IMAGE_MAX_PER_REQUEST = 6;
-  // 上游多模态路径的总预算实测（2026-11-07，55 万字符文本 + 6 图 OK；60 万 + 任意图片必拒「参数错误」；
-  // 纯文本路径是 80 万字符）：对话超过该长度时省略图片按纯文本继续
-  const IMAGE_MAX_DIALOGUE_CHARS = 500000;
-  const mcloudHeaders = (basic) => ({
-    // 头集合与 webui 实抓对齐；x-yun-client-info 为必需头（缺失会被 hcy 判 04000003「请求头不合法」）
-    Accept: "application/json, text/plain, */*",
-    Authorization: basic,
-    "Content-Type": "application/json;charset=UTF-8",
-    "INNER-HCY-ROUTER-HTTPS": "1",
-    "mcloud-channel": "1000101",
-    "mcloud-client": "10904",
-    "mcloud-network": "102",
-    "mcloud-skey": "",
-    "mcloud-version": "2.0.0",
-    "User-Agent": UA,
-    "x-DeviceInfo": "||||chrome|152.0.7977.130|||windows 10||zh-CN|||",
-    "x-NetType": "4",
-    "x-huawei-channelSrc": "10254500",
-    "x-inner-ntwk": "2",
-    "x-yun-api-version": "v1",
-    "x-yun-app-channel": "10175",
-    "x-yun-client-info": "||||chrome|152.0.7977.130|||windows 10||zh-CN|||",
-    "x-yun-tid": crypto.randomUUID(),
-    Origin: "https://appmail10.mail.10086.cn",
-    Referer: "https://appmail10.mail.10086.cn/",
+  // 上游多模态总预算：未显式配置时不设额外一刀切阈值（用模型自身 maxInput 会话级预算约束；
+  // 单条 message ≤ 50,000 字符由 upstream.mjs 自动分段处理）。可用 imageMaxDialogueChars / config.json 显式覆盖。
+  const IMAGE_MAX_DIALOGUE_CHARS = opts.imageMaxDialogueChars != null
+    ? Number(opts.imageMaxDialogueChars)
+    : (config.imageMaxDialogueChars != null ? Number(config.imageMaxDialogueChars) : 0);
+  const VISION_POLICY = opts.visionPolicy || config.visionPolicy || "reject"; // reject（默认）| fallback
+  const DEFAULT_VISION_MODEL = opts.defaultVisionModel || config.defaultVisionModel || "blian_qwen38_max";
+  const STRICT_IMAGE_BUDGET = opts.strictImageBudget != null
+    ? opts.strictImageBudget === true
+    : config.strictImageBudget === true;
+  const IMAGE_TIMEOUT_MS = opts.imageTimeoutMs || 15000;
+  const IMAGE_LOOKUP_IMPL = opts.lookupImpl || null;
+
+  const uploader = new CloudImageUploader({
+    tokens, fetchImpl, mcloudBaseUrl: MCLOUD_BASE, maxBytes: IMAGE_MAX_BYTES,
   });
-  const uploadFolderId = { id: null };
-  const uploadedImages = new Map(); // sha256 → { fileId, parentFileId, name, size }（同图去重：agent 循环每轮都重发图片，秒传靠这条缓存 + 平台 contentHash 去重）
-  async function ensureUploadFolder() {
-    if (uploadFolderId.id) return uploadFolderId.id;
-    const { basic } = await tokens.get();
-    let parent = "/";
-    for (const name of ["AI空间", "灵犀互动记录", "本地上传"]) {
-      const res = await fetch(MCLOUD_BASE + "/hcy/file/create", {
-        method: "POST",
-        headers: mcloudHeaders(basic),
-        body: JSON.stringify({ parentFileId: parent, name, type: "folder", fileRenameMode: "refuse" }),
-      });
-      const j = await res.json().catch(() => null);
-      if (!j || j.code !== "0000" || !j.data?.fileId) {
-        throw new UpstreamError(`云盘目录创建失败（${name}）：${j ? JSON.stringify(j).slice(0, 150) : "HTTP " + res.status}`, { status: 502 });
-      }
-      parent = j.data.fileId;
-    }
-    uploadFolderId.id = parent;
-    return parent;
-  }
-  async function uploadImage({ buffer, mime, name }) {
-    const hash = crypto.createHash("sha256").update(buffer).digest("hex");
-    const hit = uploadedImages.get(hash);
-    if (hit) return hit;
-    const { basic } = await tokens.get();
-    const parentId = await ensureUploadFolder();
-    const createRes = await fetch(MCLOUD_BASE + "/hcy/file/create", {
-      method: "POST",
-      headers: mcloudHeaders(basic),
-      body: JSON.stringify({
-        fileRenameMode: "auto_rename",
-        contentType: "application/oct-stream",
-        type: "file",
-        name, size: buffer.length,
-        contentHashAlgorithm: "sha256",
-        contentHash: hash,
-        partInfos: [{ parallelHashCtx: { partOffset: 0 }, partNumber: 1, partSize: buffer.length }],
-        parentFileId: parentId,
-      }),
-    });
-    const create = await createRes.json().catch(() => null);
-    if (!create || create.code !== "0000" || !create.data?.fileId) {
-      throw new UpstreamError(`图片上传失败（create）：${create ? JSON.stringify(create).slice(0, 150) : "HTTP " + createRes.status}`, { status: 502 });
-    }
-    const meta = create.data;
-    if (!((meta.exist || meta.rapidUpload) && meta.fileId)) {
-      // 秒传未命中（rapidUpload=false）：单分片直传（presigned URL 自带签名，无需鉴权头）→ complete。
-      // 秒传两种形态都直接用 fileId：exist=true（同名同 hash 重复创建）、rapidUpload=true（同 hash 异名，平台已挂新条目）
-      const part = (meta.partInfos || [])[0];
-      if (!meta.uploadId || !part?.uploadUrl) throw new UpstreamError("图片上传失败（create 未返回 uploadId/uploadUrl）", { status: 502 });
-      const put = await fetch(part.uploadUrl, { method: "PUT", body: buffer, headers: { "Content-Type": "application/oct-stream" } });
-      if (!put.ok) throw new UpstreamError(`图片上传失败（对象存储 PUT ${put.status}）`, { status: 502 });
-      const completeRes = await fetch(MCLOUD_BASE + "/hcy/file/complete", {
-        method: "POST",
-        headers: mcloudHeaders(basic),
-        body: JSON.stringify({ fileId: meta.fileId, uploadId: meta.uploadId, contentHash: hash, contentHashAlgorithm: "sha256" }),
-      });
-      const complete = await completeRes.json().catch(() => null);
-      if (!complete || complete.code !== "0000") {
-        throw new UpstreamError(`图片上传失败（complete）：${complete ? JSON.stringify(complete).slice(0, 150) : "HTTP " + completeRes.status}`, { status: 502 });
-      }
-    }
-    const out = { fileId: meta.fileId, parentFileId: meta.parentFileId || parentId, name: meta.fileName || name, size: buffer.length };
-    uploadedImages.set(hash, out);
-    if (uploadedImages.size > 64) uploadedImages.delete(uploadedImages.keys().next().value);
-    return out;
-  }
-  /** OpenAI 图片 URL → { buffer, mime, ext }：支持 data:base64 与 https 下载 */
-  async function decodeImageUrl(url) {
-    const m = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(String(url || "").replace(/\s+/g, ""));
-    if (m) {
-      const buffer = Buffer.from(m[2], "base64");
-      return { buffer, mime: m[1].toLowerCase(), ext: (m[1].split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg") };
-    }
-    if (/^https:\/\//i.test(url)) {
-      const res = await fetch(url);
-      if (!res.ok) throw new UpstreamError(`图片下载失败（HTTP ${res.status}）`, { status: 400 });
-      const mime = (res.headers.get("content-type") || "image/png").split(";")[0].toLowerCase();
-      const buffer = Buffer.from(await res.arrayBuffer());
-      const extFromUrl = (/\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(url) || [])[1];
-      return { buffer, mime, ext: (extFromUrl || mime.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg") };
-    }
-    throw new UpstreamError("不支持的 image_url（仅支持 data:base64 与 https://）", { status: 400 });
-  }
+  const decodeImageUrl = (url) => decodeImageInput(url, {
+    fetchImpl, lookupImpl: IMAGE_LOOKUP_IMPL, maxBytes: IMAGE_MAX_BYTES, timeoutMs: IMAGE_TIMEOUT_MS,
+  });
   /** 从 messages 里提取 OpenAI 视觉图片；stateless 多轮取全部 user 消息（去重后上传很便宜），会话模式只取最后一条 */
   function extractImageUrls(msgs, lastOnly) {
     const users = msgs.filter((m) => m.role === "user");
@@ -237,10 +198,17 @@ export function createGateway(opts = {}) {
     return out;
   }
 
+  // 注意：node --test 隔离子进程（NODE_TEST_CONTEXT=child-v8）在 stdout 上传输 v8.serialize 二进制测试事件帧，
+  // 在 test() 上下文之外（如 HTTP server 回调）直接 console.log 会写入裸字节破坏帧边界导致父进程反序列化崩溃。
+  // 因此仅在测试子进程内把后台运行日志改道 stderr；正常 CLI / 桌面 App 运行保持 console.log 不变。
+  const writeConsole = process.env.NODE_TEST_CONTEXT
+    ? (s) => { try { process.stderr.write(s + "\n"); } catch { /* ignore */ } }
+    : (s) => console.log(s);
   const log = (line) => {
-    console.log(line);
+    writeConsole(line);
     try { opts.onLog?.(line); } catch { /* ignore */ }
   };
+  upstream.onLog = (line) => { try { log(line); } catch { /* ignore */ } };
 
   // 管理令牌：优先显式传入 → 环境变量 → 落盘复用（App 与面板共享）
   const ADMIN_TOKEN_FILE = path.join(DATA_SUBDIR, "admin-token");
@@ -281,6 +249,8 @@ export function createGateway(opts = {}) {
     creds.sid = c.sid ?? creds.sid;
     creds.cookie = c.cookie ?? creds.cookie;
     writeJsonFile(CRED_FILE, { sid: creds.sid, cookie: creds.cookie });
+    tokens.updateCreds({ sid: creds.sid, cookie: creds.cookie });
+    uploader.clearCache(); // 切换账号立即清空目录与图片 sha 缓存，绝不跨账号复用 fileId
     log(`[admin] 凭据已更新（sid ${String(creds.sid).slice(0, 8)}…，cookie ${String(creds.cookie).split(";").length} 项）`);
   };
   const getConfig = () => ({ port: Number(process.env.GATEWAY_PORT || cfgFile.port || config.port), apiKey: process.env.GATEWAY_API_KEY ?? config.apiKey ?? "", defaultModel: cfgFile.defaultModel || config.defaultModel });
@@ -290,6 +260,9 @@ export function createGateway(opts = {}) {
     if (patch.apiKey !== undefined) config.apiKey = patch.apiKey;
     if (patch.defaultModel !== undefined) config.defaultModel = patch.defaultModel;
     if (patch.port !== undefined) config.port = patch.port;
+    for (const k of ["visionPolicy", "defaultVisionModel", "strictImageBudget", "imageMaxDialogueChars", "includeUsage"]) {
+      if (patch[k] !== undefined) config[k] = patch[k];
+    }
   };
 
   /* ---------------- 工具 ---------------- */
@@ -395,192 +368,7 @@ function renderToolsPrompt(tools) {
   );
 }
 
-/* ---- 幻觉工具名治理：语义别名 + 参数适配 ----
- * 上游模型偶尔无视清单输出训练先验里的工具名（bash / read_file / write_file…），
- * 原样透传会被客户端以 "Tool 'xxx' is not in the allowed list" 拒绝并中断 agent 循环。
- * 这里按 token 语义重叠把幻觉名映射到本次清单里最接近的工具，并把参数键适配到目标 schema。
- */
-
-/** 幻觉名 token → 清单工具名 token 的强同义表（命中按 2 分计） */
-const TOKEN_SYNONYMS = {
-  bash: "exec command cmd shell terminal",
-  shell: "exec command cmd bash",
-  terminal: "exec command cmd shell console",
-  console: "exec command cmd terminal",
-  run: "exec execute command",
-  execute: "exec run command",
-  command: "cmd exec",
-  cmd: "command exec",
-  script: "exec command",
-  cat: "read",
-  view: "read show open",
-  open: "read show view",
-  show: "read view",
-  load: "read",
-  create: "write save",
-  save: "write create",
-  store: "write save",
-  patch: "edit replace modify",
-  modify: "edit replace update",
-  update: "edit replace modify",
-  replace: "edit modify patch",
-  find: "grep glob search",
-  search: "grep glob find",
-  list: "glob ls",
-  ls: "glob list",
-  glob: "find list ls",
-  fetch: "fetch url http",
-  url: "fetch http",
-  http: "fetch url",
-  internet: "web search",
-  websearch: "web search internet",
-  agent: "task subagent spawn",
-  task: "agent subagent",
-  subagent: "agent task spawn",
-  spawn: "agent task",
-  todo: "todo task plan",
-  notebook: "notebookedit notebook",
-};
-
-/** 工具名分词：camelCase / snake / kebab 统一拆开（ExecCommand → [exec, command]） */
-const nameTokens = (s) =>
-  String(s)
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-
-/**
- * 幻觉工具名 → 本次清单里语义最接近的工具。评分：token 精确命中 2 分，同义表命中 2 分；
- * 唯一最高分且 ≥2 才采纳（并列视为歧义，不映射）。
- */
-function aliasTarget(name, allowedTools) {
-  const A = nameTokens(name);
-  if (!A.length) return null;
-  const scored = allowedTools.map((allowed) => {
-    const B = new Set(nameTokens(allowed));
-    let score = 0;
-    for (const t of A) {
-      if (B.has(t)) { score += 2; continue; }
-      const syn = String(TOKEN_SYNONYMS[t] || "").split(" ").filter(Boolean);
-      if (syn.some((s) => B.has(s))) score += 2;
-    }
-    return { allowed, score };
-  });
-  const max = Math.max(0, ...scored.map((s) => s.score));
-  if (max < 2) return null;
-  const winners = scored.filter((s) => s.score === max);
-  if (winners.length !== 1) return null; // 歧义不猜
-  return winners[0];
-}
-
-/** 参数键的等义词族：幻觉参数键 → 目标 schema 里同族的键 */
-const ARG_KEY_FAMILIES = [
-  ["command", "cmd", "commandline", "commandline", "shellcommand", "shell_command", "terminalcommand", "terminal_command", "bashcommand", "bash_command", "script", "instruction", "cli"],
-  ["path", "filepath", "file_path", "file", "filename", "location", "uri", "target", "dir", "directory"],
-  ["content", "text", "data", "body", "source", "value", "input", "code", "payload", "newstring", "new_string", "replacement"],
-  ["oldstring", "old_string", "oldtext", "old_text", "pattern", "query", "regex"],
-  ["url", "link", "href", "address"],
-  ["outputmode", "output_mode", "mode", "format"],
-  ["limit", "count", "max", "topk", "top_k"],
-  ["description", "desc", "message", "reason", "summary"],
-  ["offset", "start", "begin", "from"],
-  ["name", "toolname", "tool_name", "id", "key", "domain"],
-];
-
-const canonKey = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, "");
-
-/**
- * 幻觉调用的参数 → 目标工具 schema 的键名适配（bash{command} → ExecCommand{cmd}）。
- * 只重命名键、不动值；无法归族的键保留原名（客户端一般容忍多余键）；
- * 目标 required 键缺失且恰好剩一个未匹配键时，把它映射为该 required 键。
- * 参数不是可解析对象时原样返回（changed=false），不强改。
- */
-function adaptCallArgsToSchema(argsValue, fnDef) {
-  const props = fnDef?.parameters?.properties;
-  const required = Array.isArray(fnDef?.parameters?.required) ? fnDef.parameters.required : [];
-  const result = { changed: false, arguments: null };
-  if (!props || !Object.keys(props).length) return result;
-  let args = argsValue;
-  if (typeof args === "string") {
-    try { args = JSON.parse(args); }
-    catch { try { args = JSON.parse(repairJsonLoose(args)); } catch { return result; } }
-  }
-  if (!args || typeof args !== "object" || Array.isArray(args)) return result;
-  const canonProps = new Map(Object.keys(props).map((k) => [canonKey(k), k]));
-  const out = {};
-  const leftovers = [];
-  for (const [k, v] of Object.entries(args)) {
-    if (k in props) { out[k] = v; continue; }
-    const direct = canonProps.get(canonKey(k));
-    if (direct) { out[direct] = v; result.changed = true; continue; }
-    const fam = ARG_KEY_FAMILIES.find((f) => f.some((x) => canonKey(x) === canonKey(k)));
-    const hit = fam && Object.keys(props).find((p) => fam.some((x) => canonKey(x) === canonKey(p)));
-    if (hit) { out[hit] = v; result.changed = true; continue; }
-    leftovers.push([k, v]);
-  }
-  for (const req of required) {
-    if (req in out) continue;
-    if (leftovers.length === 1) { const [k, v] = leftovers.shift(); out[req] = v; result.changed = true; }
-  }
-  for (const [k, v] of leftovers) out[k] = v;
-  const sameKeys = !result.changed
-    && Object.keys(out).length === Object.keys(args).length
-    && Object.keys(out).every((k) => k in args);
-  if (!sameKeys) result.arguments = JSON.stringify(out);
-  return result;
-}
-
-/**
- * 工具名归一器：把模型输出的畸形/幻觉工具名映射到本次请求的清单。
- * 层级：原样 → 前缀/命名空间剥离（tools__、functions.、mcp__srv__）→ 大小写 → 语义别名（含参数适配）→ 后缀匹配。
- * 全部落空则原样放行，让客户端明确报错而不是静默丢调用。
- */
-function createToolCallNormalizer(tools, { log } = {}) {
-  const allowedTools = tools.map((t) => t?.function?.name).filter((n) => typeof n === "string" && n);
-  const allowedLower = new Map(allowedTools.map((n) => [n.toLowerCase(), n]));
-  const schemaOf = (name) => tools.find((t) => (t?.function?.name || t?.name) === name)?.function ?? null;
-  const normalize = (call) => {
-    const fn = call?.function;
-    if (!fn) return null;
-    let name = String(fn.name || "").trim();
-    if (!name) return null;
-    if (!allowedTools.length || allowedTools.includes(name)) return call;
-    let matched = "";
-    const candidates = [
-      name.replace(/^(?:tools?|functions?)__/i, ""),           // tools__CallDeferredTool → CallDeferredTool
-      name.split(/[.:/]/).pop(),                                // functions.Read → Read
-      name.replace(/^(?:tools?|functions?)[._-]/i, ""),
-      name.replace(/^[\w.-]+?__/, ""),                          // mcp__server__tool → tool
-    ];
-    for (const c of candidates) {
-      if (!c) continue;
-      if (allowedTools.includes(c)) { matched = c; break; }
-      const hit = allowedLower.get(c.toLowerCase());
-      if (hit) { matched = hit; break; }
-    }
-    if (!matched) {
-      const alias = aliasTarget(name, allowedTools);
-      if (alias) matched = alias.allowed;
-    }
-    if (matched) {
-      const adapted = adaptCallArgsToSchema(fn.arguments, schemaOf(matched));
-      log?.(`[tools] 工具名归一: ${name} → ${matched}${adapted.changed ? "（参数键已适配）" : ""}`);
-      fn.name = matched;
-      if (adapted.arguments != null) fn.arguments = adapted.arguments;
-      return call;
-    }
-    const tail = allowedTools.find((t) => t.toLowerCase().endsWith(name.split(/[.:/]/).pop().toLowerCase()));
-    if (tail) { fn.name = tail; return call; }
-    return call; // 未命中就原样放行，让客户端明确报错而不是静默丢调用
-  };
-  return { normalize, allowedTools };
-}
-
-/* ---- tool_choice 强制支持 ----
- * OpenAI 语义：required / {type:"function",function:{name}} 时模型必须发起工具调用。
- * 上游无原生支持 → 注入高优先级指令；非流式下若模型仍不调用，可带更强指令重试一次。
- */
+/* ---- 工具调用解析与归一：核心纯函数已抽离至 gateway/tool-parser.mjs，此处保留业务薄封装与 __internals 兼容 ---- */
 function parseToolChoice(tool_choice, tools) {
   const names = tools.map((t) => t?.function?.name).filter((n) => typeof n === "string" && n);
   if (!names.length) return { forced: "", required: false };
@@ -610,742 +398,9 @@ function renderToolChoiceDirective(choice) {
   );
 }
 
-/* ---- <tool_call> 文本流提取器：处理跨 chunk 边界，输出 text / tool_call 事件 ---- */
-const TC_OPEN = "<tool_call>";
-const TC_CLOSE = "</tool_call>";
-const TR_OPEN = "<tool_response>"; // 助手永远不该输出；出现了=模型在复述/伪造转录稿，剥离
-const TR_CLOSE = "</tool_response>";
-
-/** 尾部与标签前缀的最大重叠长度（防止标签被 chunk 切断） */
-function tagOverlap(s, tag) {
-  const max = Math.min(s.length, tag.length - 1);
-  for (let k = max; k > 0; k--) if (s.endsWith(tag.slice(0, k))) return k;
-  return 0;
-}
-
-/** 孤立闭合标签（qwen 连续多工具调用时多余的 </tool_call> 残骸）连同周边空白一并剥除 */
-const STRAY_CLOSE_RE = /(?:\s*<\/tool_call>|\s*<\/tool_response>)+/g;
-
-/**
- * 修复 JSON 字符串值内的裸引号/换行（模型输出 shell 命令等含双引号内容时的常见非法 JSON）。
- * 启发式：字符串内的引号若后面（跳过空白）不是 , } ] : 或结尾，则视为内容引号 → 转义。
- */
-function repairUnescapedQuotes(s) {
-  let out = "";
-  let inStr = false;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (!inStr) {
-      if (ch === '"') inStr = true;
-      out += ch;
-      continue;
-    }
-    if (ch === "\\") { out += ch + (s[i + 1] ?? ""); i++; continue; }
-    if (ch === '"') {
-      let j = i + 1;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      const next = s[j];
-      if (next === undefined || next === "," || next === "}" || next === "]" || next === ":") {
-        inStr = false;
-        out += ch;
-      } else {
-        out += '\\"'; // 内容引号：模型漏转义
-      }
-      continue;
-    }
-    if (ch === "\n") { out += "\\n"; continue; }
-    if (ch === "\r") continue;
-    if (ch === "\t") { out += "\\t"; continue; }
-    out += ch;
-  }
-  return out;
-}
-
-/**
- * <tool_call> 块 → OpenAI tool_call 结构。
- * 上游模型会混用三种方言，必须全部支持：
- *   1) JSON：       {"name":"Edit","arguments":{...}}
- *   2) HERMES XML： <function=Read>\n<parameter=path>\n/a.txt\n</parameter>\n</function>
- *   3) invoke XML： <invoke name="Edit"><parameter name="file_path">…</parameter>
- * 一个块内可能有多个并行调用，故返回数组。
- */
-function mkToolCall(name, args, index) {
-  return {
-    id: "call_139_" + crypto.randomUUID().slice(0, 8),
-    index,
-    type: "function",
-    function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args ?? {}) },
-  };
-}
-
-/** <parameter=KEY>value</parameter> 或 <parameter name="KEY">value</parameter> 序列 → 对象 */
-function parseXmlParams(body) {
-  const args = {};
-  const re = /<parameter\s*(?:=\s*([^>\s]+)|name\s*=\s*["']([^"']+)["'])\s*>/g;
-  const marks = [];
-  let m;
-  while ((m = re.exec(body))) marks.push({ key: (m[1] || m[2] || "").trim(), start: re.lastIndex, tagStart: m.index });
-  for (let i = 0; i < marks.length; i++) {
-    const end = i + 1 < marks.length ? marks[i + 1].tagStart : body.length; // 值止于下一个标签的起始 '<'
-    let val = body.slice(marks[i].start, end);
-    // 逐层剥掉尾部堆叠的闭合标签（</parameter>\n</function> 这种）——
-    // 链式单次替换会漏掉先被上层标签"曝光"出来的内层闭合标签，导致参数值粘上 </parameter> 残骸
-    let prev;
-    do {
-      prev = val;
-      val = val.replace(/(?:<\/parameter>|<\/function>|<\/invoke>|<\/tool_call>)\s*$/i, "");
-    } while (val !== prev);
-    val = val.replace(/^\r?\n/, "").replace(/\s+$/, "");
-    if (marks[i].key) args[marks[i].key] = val;
-  }
-  return args;
-}
-
-/** qwen HERMES：<function=NAME> … </function>，可连续多个 */
-function parseHermesCalls(raw) {
-  const out = [];
-  const re = /<function\s*(?:=\s*([^>\s]+)|name\s*=\s*["']([^"']+)["'])\s*>\s*([\s\S]*?)(?=<\/function>|(?=<function\s*(?:=|name\s*=))|$)/g;
-  let m;
-  while ((m = re.exec(raw))) out.push({ name: (m[1] || m[2] || "").trim(), args: parseXmlParams(m[3] || "") });
-  return out.filter((c) => c.name);
-}
-
-/** Anthropic 风格：<invoke name="NAME">…</invoke>（模型常省略 </invoke>） */
-function parseInvokeCalls(raw) {
-  const out = [];
-  const re = /<invoke\s+name\s*=\s*["']([^"']+)["']\s*>\s*([\s\S]*?)(?=<\/invoke>|(?=<invoke\s)|$)/g;
-  let m;
-  while ((m = re.exec(raw))) out.push({ name: m[1].trim(), args: parseXmlParams(m[2] || "") });
-  return out.filter((c) => c.name);
-}
-
-/** 修掉字符串里的裸换行/Tab 与尾随逗号——模型写多行代码时常犯 */
-function repairJsonLoose(s) {
-  let out = "", inStr = false, esc = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (esc) { out += c; esc = false; continue; }
-    if (c === "\\") { out += c; esc = true; continue; }
-    if (c === '"') { inStr = !inStr; out += c; continue; }
-    if (inStr) {
-      if (c === "\n") { out += "\\n"; continue; }
-      if (c === "\r") continue;
-      if (c === "\t") { out += "\\t"; continue; }
-    }
-    out += c;
-  }
-  return out.replace(/,\s*([}\]])/g, "$1");
-}
-
-/** 把 {"name":"tool_call","arguments":{"name":"Read","arguments":{...}}} 这类包装层剥开 */
-function unwrapNested(c, depth = 0) {
-  const WRAPPER = /^(tool_calls?|tools?|functions?|invoke|call|arguments|parameters)$/i;
-  if (depth > 3 || !WRAPPER.test(c.name)) return c;
-  const a = c.args;
-  if (!a || typeof a !== "object") return c;
-  const nextName = a.name ?? a.tool_name ?? a.toolName ?? a.function ?? a.tool;
-  if (typeof nextName !== "string" || !nextName.trim()) return c;
-  let nextArgs = a.arguments ?? a.parameters ?? a.params ?? a.args ?? a.input ?? {};
-  if (typeof nextArgs === "string") {
-    try { nextArgs = JSON.parse(nextArgs); } catch { try { nextArgs = JSON.parse(repairJsonLoose(nextArgs)); } catch { /* 保持原样 */ } }
-  }
-  return unwrapNested({ name: nextName.trim(), args: nextArgs }, depth + 1);
-}
-
-/** 中文/排版引号（“ ” „ ″）→ ASCII 引号：只在结构位置转换，正文里的中文引号原样保留 */
-function repairSmartQuotes(s) {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "\u201c" || c === "\u201d" || c === "\u201e" || c === "\u2033") {
-      let p = i - 1;
-      while (p >= 0 && /\s/.test(s[p])) p--;
-      const prev = p >= 0 ? s[p] : "";
-      let n = i + 1;
-      while (n < s.length && /\s/.test(s[n])) n++;
-      const next = n < s.length ? s[n] : "";
-      const openCtx = prev === ":" || prev === "," || prev === "{" || prev === "[" || prev === "";
-      const closeCtx = next === "," || next === "}" || next === "]" || next === ":" || next === "";
-      if (openCtx || closeCtx) { out += '"'; continue; } // 当成字符串定界符
-    }
-    out += c; // 正文中的“引号”保留
-  }
-  return out;
-}
-
-/**
- * 过度转义修复：模型把 JSON 结构引号也转义了（PowerShell 嵌套引号场景），
- * 如 `Sort-Object\",\"description\":\"List ...\"}}`。
- *   - 字符串内 `\"` 且其后（跳过空白）是 , } ] → 视为字符串真正的结束符；
- *   - 字符串外 `\"` → 还原为结构引号。
- */
-function repairOverEscapedQuotes(s) {
-  let out = "", inStr = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (!inStr) {
-      if (c === "\\" && s[i + 1] === '"') { out += '"'; i++; continue; }
-      if (c === '"') inStr = true;
-      out += c;
-      continue;
-    }
-    if (c === "\\" && s[i + 1] === '"') {
-      let j = i + 2;
-      while (j < s.length && /\s/.test(s[j])) j++;
-      const n = s[j];
-      if (n === "," || n === "}" || n === "]") { out += '"'; inStr = false; i++; continue; }
-      out += '\\"'; i++; continue;
-    }
-    if (c === '"') { inStr = false; out += c; continue; }
-    out += c;
-  }
-  return out;
-}
-
-/** 字符串值忘写引号修复（"description":裸文字, 形态）：值以字母开头时补上引号。兜底变体。 */
-function repairUnquotedValue(s) {
-  return s.replace(/(:\s*)([A-Za-z][^"{}\[\]\n]*?)"(?=\s*[,}\]])/g, (_m, p1, p2) => `${p1}"${p2}"`);
-}
-
-/** 全角标点 → 半角（只在字符串外转换，结构位置的 ：，｛｝ 会让 JSON 直接失败） */
-function repairFullWidth(s) {
-  let out = "", inStr = false, esc = false;
-  for (const c of s) {
-    if (esc) { out += c; esc = false; continue; }
-    if (c === "\\") { out += c; esc = true; continue; }
-    if (c === '"') { inStr = !inStr; out += c; continue; }
-    if (!inStr) {
-      if (c === "\uff1a") { out += ":"; continue; }  // ：
-      if (c === "\uff0c") { out += ","; continue; }  // ，
-      if (c === "\uff5b") { out += "{"; continue; }  // ｛
-      if (c === "\uff5d") { out += "}"; continue; }  // ｝
-      if (c === "\uff1d") { out += "="; continue; }  // ＝
-    }
-    out += c;
-  }
-  return out;
-}
-
-/**
- * 结构性补全：字符串都已闭合、只差少量 } / ]（模型常少写一个右括号）。
- * 超过 3 层或字符串本身没闭合（=真截断，payload 不完整）则拒绝，避免写坏文件。
- */
-function autoCloseJson(s) {
-  let inStr = false, esc = false;
-  const depth = [];
-  for (const c of s) {
-    if (esc) { esc = false; continue; }
-    if (c === "\\") { esc = true; continue; }
-    if (inStr) { if (c === '"') inStr = false; continue; }
-    if (c === '"') { inStr = true; continue; }
-    if (c === "{" || c === "[") depth.push(c);
-    else if (c === "}" || c === "]") depth.pop();
-  }
-  if (inStr || esc || !depth.length || depth.length > 3) return null;
-  let out = s.replace(/[,\s]+$/, "");
-  for (let i = depth.length - 1; i >= 0; i--) out += depth[i] === "{" ? "}" : "]";
-  return out;
-}
-
-/**
- * 修复 JSON 字符串里的非法转义（线上 Windows 样本：E:\bf\OLDSSD500\炎龙… 的路径反斜杠）。
- *  - \X（X 不是合法转义字符）→ \\X：如 \炎、\O、\y（不修则 JSON.parse 直接失败）
- *  - 驱动器路径上下文（含 E:\ / C:\ 的字符串）里 \b\f\r\t\n 也按路径分隔符处理 → \\X：
- *    否则 \b 被解析成退格符、\n 被解析成换行，路径被静默改写、调用"成功"地打错地方
- *    （丢换行是可见失败会触发模型重试，路径改写是隐蔽错误，宁可前者）
- *  - \u 后面不是 4 位十六进制（如 \users）→ \\u
- */
-function repairInvalidEscapes(s) {
-  let out = "";
-  for (let i = 0; i < s.length; ) {
-    if (s[i] !== '"') { out += s[i++]; continue; }
-    // 找字符串结束（尊重转义），整段交给 repairStrEscapes
-    let j = i + 1;
-    while (j < s.length) {
-      if (s[j] === "\\") { j += 2; continue; }
-      if (s[j] === '"') break;
-      j++;
-    }
-    const seg = s.slice(i, j + 1);
-    const isDrive = /[A-Za-z]:\\/.test(seg);
-    let body = "";
-    for (let k = 1; k < seg.length - 1; k++) {
-      const c = seg[k];
-      if (c !== "\\") { body += c; continue; }
-      const n = seg[k + 1] ?? "";
-      if (n === "") { body += c; continue; }
-      if (!'"\\/:bfnrtu'.includes(n)) { body += "\\\\" + n; k++; continue; }
-      if (isDrive && "bfrtn".includes(n)) { body += "\\\\" + n; k++; continue; }
-      if (n === "u" && !/^[0-9a-fA-F]{4}/.test(seg.slice(k + 2, k + 6))) { body += "\\\\u"; k++; continue; }
-      body += c + n; k++;
-    }
-    out += '"' + body + (j < s.length ? '"' : "");
-    i = j + 1; // 跳过闭合引号（未闭合则跳到末尾）
-  }
-  return out;
-}
-
-/** JSON 客体/数组：依次尝试渐进式修复（弯引号 / 全角标点 / 非法转义 / 裸换行 / 尾逗号 / 未转义引号 / 过度转义 / 忘写值引号 / 结构补全） */
-function parseJsonCalls(raw) {
-  const tryParse = (s) => {
-    const variants = [];
-    const add = (x) => { if (x != null && !variants.includes(x)) variants.push(x); };
-    // 先于原串尝试：\n/\t/\b 是合法转义，原串可能"成功"解析但值被静默污染（E:\temp → E:<TAB>emp）
-    const esc0 = repairInvalidEscapes(s);
-    add(esc0);
-    add(s);
-    const sq = repairSmartQuotes(s);
-    add(sq);
-    const fw = repairFullWidth(sq);
-    add(fw);
-    const esc = repairInvalidEscapes(fw);
-    add(esc);
-    const loose = repairJsonLoose(esc);
-    add(loose);
-    add(repairUnescapedQuotes(loose));
-    add(repairUnescapedQuotes(repairJsonLoose(s))); // 不走弯引号修复的兜底
-    add(autoCloseJson(loose));                       // 只差右括号：补全后通常能拿到完整参数
-    add(repairInvalidEscapes(loose));                // Windows 裸反斜杠路径（E:\bf\...，模型忘写双反斜杠）
-    add(repairOverEscapedQuotes(loose));             // 结构引号被过度转义（PowerShell 嵌套引号场景）
-    add(repairUnquotedValue(loose));                 // 字符串值忘写引号（"description":裸文字）
-    for (const v of variants) {
-      try { return JSON.parse(v); } catch { /* 继续尝试 */ }
-    }
-    return null;
-  };
-  /** 解析成功的对象 → 调用列表（拆包装层） */
-  const toCalls = (obj) => {
-    const list = Array.isArray(obj) ? obj : Array.isArray(obj.tool_calls) ? obj.tool_calls : [obj];
-    const out = [];
-    for (const it of list) {
-      const name = it?.name ?? it?.function?.name ?? it?.tool_name;
-      if (!name || typeof name !== "string") continue;
-      let args = it.arguments ?? it.function?.arguments ?? it.parameters ?? it.args ?? {};
-      if (typeof args === "string") { const p = tryParse(args); if (p) args = p; }
-      out.push(unwrapNested({ name: name.trim(), args }));
-    }
-    return out;
-  };
-  let obj = tryParse(raw);
-  if (obj) return toCalls(obj);
-  // 整块解析失败：逐个扫描顶层配对 JSON 区域（覆盖"前后杂文字包裹单调用"与
-  // "块内多个并列调用/嵌套第二个 <tool_call>"两类，线上 Windows 样本均出现过）
-  const calls = [];
-  let i = raw.indexOf("{");
-  while (i >= 0) {
-    const end = scanBalancedJson(raw, i);
-    if (end < 0) {
-      // 最后一个未闭合（上游截断）：结构能补全就补全；
-      // 补不出时若前面已找回调用则静默补发空参数骨架，否则返回空走「截断提示 + 补发」路径（给模型留重试指引）
-      const tail = raw.slice(i);
-      const closed = autoCloseJson(repairSmartQuotes(repairInvalidEscapes(tail)));
-      const objs = closed ? tryParse(closed) : null;
-      if (objs) { calls.push(...toCalls(objs)); break; }
-      if (calls.length) {
-        const nm = (tail.match(/"name"\s*:\s*["“”']([^"“”'\s}]+)/) || [])[1];
-        if (nm) calls.push(unwrapNested({ name: nm.trim(), args: {} }));
-      }
-      break;
-    }
-    const regionObj = tryParse(raw.slice(i, end));
-    if (regionObj) calls.push(...toCalls(regionObj));
-    i = raw.indexOf("{", end);
-  }
-  return calls;
-}
-
-/**
- * 杂交方言（线上 Windows 样本）：模型把 HERMES 的 <function=NAME> 错写成 <parameter=NAME>，
- * 参数整体塞进 <parameter=arguments>{"cmd":…}</parameter>，结尾 </function> 还在。
- * 形态：<parameter=ExecCommand></parameter><parameter=arguments>{…}</parameter></function>
- */
-function parseParameterWrapperCalls(raw) {
-  const pairs = [];
-  const re = /<parameter\s*(?:=\s*([^>\s]+)|name\s*=\s*["']([^"']+)["'])\s*>([\s\S]*?)<\/parameter>/g;
-  let m;
-  while ((m = re.exec(raw))) pairs.push({ key: (m[1] || m[2] || "").trim(), val: m[3] ?? "" });
-  const out = [];
-  for (let i = 0; i + 1 < pairs.length; i++) {
-    const a = pairs[i], b = pairs[i + 1];
-    if (a.val.trim() || b.key.toLowerCase() !== "arguments") continue;
-    let args = null;
-    try { args = JSON.parse(b.val); }
-    catch { try { args = JSON.parse(repairJsonLoose(repairInvalidEscapes(b.val))); } catch { continue; } }
-    if (args && typeof args === "object" && !Array.isArray(args) && Object.keys(args).length) {
-      out.push({ name: a.key, args });
-    }
-  }
-  return out;
-}
-
-/** 块内容 → tool_call 数组（按方言优先级尝试） */
-function parseToolCallBlock(inner, index) {
-  const raw = String(inner || "").trim().replace(/^```[a-z]*\s*/i, "").replace(/\s*```$/, "").trim();
-  if (!raw) return [];
-  for (const group of [parseHermesCalls(raw), parseInvokeCalls(raw), parseParameterWrapperCalls(raw), parseJsonCalls(raw)]) {
-    if (group.length) return group.map((c, i) => mkToolCall(c.name, c.args, index + i));
-  }
-  return [];
-}
-
-/** 是否看起来是工具协议残片（而非正常正文） */
-function looksLikeProtocol(s) {
-  return /<function\s*=|<\/function>|<parameter\s*=|<\/parameter>|<invoke\s|"arguments"\s*:/.test(String(s || ""));
-}
-
-/**
- * 工具协议残片的诊断提示：区分「被截断」与「格式不合法」，各自给出可执行的纠正方式。
- * 返回 name 时调用方会补发一个空参数调用，保证 agent 循环不被掐断。
- */
-function toolCallFailure(inner, { closed = false } = {}) {
-  const s = String(inner || "");
-  // 留档：解析失败的原始块写到 data/failed-toolcalls/（保留最近 20 份），便于事后定位是哪种畸形；
-  // 另可用 LINGXI_CAPTURE_DIR 指定目录。
-  const dumpDirs = [process.env.LINGXI_CAPTURE_DIR, path.join(DATA_SUBDIR, "failed-toolcalls")].filter(Boolean);
-  for (const dir of dumpDirs) {
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, `failed-${Date.now()}.txt`), s);
-      const old = fs.readdirSync(dir).filter((f) => /^failed-\d+\.txt$/.test(f)).sort().slice(0, -20);
-      for (const f of old) { try { fs.unlinkSync(path.join(dir, f)); } catch { /* ignore */ } }
-      break; // 成功一处即可
-    } catch { /* 忽略留档失败 */ }
-  }
-  const name =
-    (s.match(/<function\s*(?:=\s*|name\s*=\s*["'])([^"'>\s]+)/) || [])[1] ||
-    (s.match(/<invoke\s+name\s*=\s*["']([^"']+)["']/) || [])[1] ||
-    (s.match(/"name"\s*:\s*["“”']([^"“”'\s]+)["“”']/) || [])[1] || "";
-  const who = name ? `（${name}）` : "";
-  const text = closed
-    ? `\n[网关] 工具调用格式不完整${who}：该块 ${s.length} 字符但参数无法解析（常见原因：JSON 与 XML 标签混用、引号未转义）。已丢弃参数并重新发起该调用，请补全参数后重试。\n`
-    : `\n[网关] 工具调用被截断${who}：输出在 ${s.length} 字符处中断（未出现闭合标签）。已丢弃参数并重新发起该调用，请缩小单次调用的参数体积或分段写入。\n`;
-  return { name, text };
-}
-
-class ToolCallExtractor {
-  /**
-   * @param {string[]|null} allowedNames 本次请求提供的工具名；给了才启用裸 JSON 识别（避免误吃正文）
-   * @param {(name:string)=>boolean} [canAlias] 幻觉工具名是否可被语义别名兜住；
-   *   给了才对「清单外但可别名」的裸 JSON 也按调用识别（<tool_call> 包裹路径由 normalizer 统一处理）
-   */
-  constructor(allowedNames = null, canAlias = null) {
-    this.pend = ""; this.inCall = false; this.inResp = false; this.nextIndex = 0;
-    this.allowed = Array.isArray(allowedNames) && allowedNames.length ? allowedNames : null;
-    this.canAlias = typeof canAlias === "function" ? canAlias : null;
-  }
-  /** 名字是否属于本次请求的工具（容忍 tools__ 前缀与大小写；可别名兜底的幻觉名也算） */
-  _nameOk(name) {
-    if (!this.allowed) return false;
-    const n = String(name || "").trim();
-    if (!n) return false;
-    const short = n.replace(/^(?:tools?|functions?)__/i, "").split(/[.:/]/).pop();
-    if (this.allowed.some((a) => a === n || a === short || a.toLowerCase() === short.toLowerCase())) return true;
-    return !!(this.canAlias && this.canAlias(n));
-  }
-  /** 尝试把缓冲里的裸 JSON 当作工具调用；返回 { events, consumed } 或 null（需等待更多数据） */
-  _tryBareJson(final) {
-    if (!this.allowed) return null;
-    const m = BARE_JSON_RE.exec(this.pend);
-    if (!m) return null;
-    const start = m.index;
-    const end = scanBalancedJson(this.pend, start);
-    if (end < 0) {
-      // 未闭合：可能还在流里；超过 64KB 说明不是调用，放弃识别
-      if (!final && this.pend.length - start <= 65536) return { events: [], consumed: 0, wait: true };
-      if (final) {
-        // 流已结束仍不闭合 → 按"少右括号/被截断"处理：能补全就补，补不出就给空参数补发
-        const tailRaw = this.pend.slice(start);
-        const closed = autoCloseJson(repairSmartQuotes(tailRaw));
-        // 能补全就走补全；补不出也把原始尾巴过一遍完整修复链（平衡但非法的 JSON 可能在这一步被救回）
-        const fixed = closed ? parseToolCallBlock(closed, this.nextIndex) : parseToolCallBlock(repairSmartQuotes(tailRaw), this.nextIndex);
-        const events2 = [];
-        const before2 = this.pend.slice(0, start).replace(/```(?:json)?\s*$/i, "");
-        if (before2) events2.push({ type: "text", text: before2 });
-        if (fixed.length && fixed.every((c) => this._nameOk(c.function.name))) {
-          for (const c of fixed) events2.push({ type: "tool_call", call: c });
-          this.nextIndex += fixed.length;
-        } else {
-          const nameM = tailRaw.match(/"name"\s*:\s*["“”']([^"“”'\s]+)/);
-          const fail = toolCallFailure(tailRaw, { closed: false });
-          events2.push({ type: "text", text: fail.text });
-          if (nameM && this._nameOk(nameM[1])) events2.push({ type: "tool_call", call: mkToolCall(nameM[1], {}, this.nextIndex++) });
-        }
-        return { events: events2, consumed: this.pend.length, wait: false };
-      }
-      return null;
-    }
-    const events = [];
-    const before = this.pend.slice(0, start).replace(/```(?:json)?\s*$/i, "");
-    if (before) events.push({ type: "text", text: before });
-    const candidate = this.pend.slice(start, end);
-    const calls = parseToolCallBlock(candidate, this.nextIndex);
-    if (calls.length && calls.every((c) => this._nameOk(c.function.name))) {
-      for (const c of calls) events.push({ type: "tool_call", call: c });
-      this.nextIndex += calls.length;
-      let rest = this.pend.slice(end);
-      rest = rest.replace(/^\s*```/, ""); // 被 ```json 包裹时去掉收尾围栏
-      return { events, consumed: end + (this.pend.slice(end).length - rest.length), wait: false };
-    }
-    if (!calls.length) {
-      // 裸 JSON 确实命中（BARE_JSON_RE + 名字在清单）却解析失败（畸形/截断）：
-      // 走失败流程给提示 + 空参数补发，绝不把协议残片当正文泄漏
-      const nm = (candidate.match(/"name"\s*:\s*["“”']([^"“”'\s}]+)/) || [])[1];
-      if (nm && this._nameOk(nm)) {
-        const fail = toolCallFailure(candidate, { closed: true });
-        events.push({ type: "text", text: fail.text });
-        events.push({ type: "tool_call", call: mkToolCall(fail.name || nm, {}, this.nextIndex++) });
-        return { events, consumed: end, wait: false };
-      }
-    }
-    // 不像工具调用 → 当正文原样吐出这段，继续往后扫
-    events.push({ type: "text", text: candidate });
-    return { events, consumed: end, wait: false };
-  }
-  feed(chunk) {
-    this.pend += chunk;
-    return this._drain();
-  }
-  flush() {
-    const events = this._drain(true);
-    if (this.inCall) {
-      const calls = parseToolCallBlock(this.pend, this.nextIndex);
-      if (calls.length) {
-        for (const c of calls) events.push({ type: "tool_call", call: c });
-        this.nextIndex += calls.length;
-      } else if (this.pend.trim()) {
-        // 流在块中间结束：协议残片不回显原文，改为提示 + 空参数补发，避免 agent 循环被掐断
-        if (looksLikeProtocol(this.pend)) {
-          const fail = toolCallFailure(this.pend, { closed: false });
-          events.push({ type: "text", text: fail.text });
-          if (fail.name) events.push({ type: "tool_call", call: mkToolCall(fail.name, {}, this.nextIndex++) });
-        } else {
-          events.push({ type: "text", text: TC_OPEN + this.pend });
-        }
-      }
-      this.pend = ""; this.inCall = false;
-    } else if (this.inResp) {
-      // 流在伪造的 <tool_response> 块中间结束：整段是幻觉的工具结果，静默吞掉
-      this.pend = ""; this.inResp = false;
-    } else if (this.pend) {
-      const cleaned = this.pend.replace(STRAY_CLOSE_RE, "");
-      if (cleaned) events.push({ type: "text", text: cleaned });
-      this.pend = "";
-    }
-    return events;
-  }
-  /**
-   * 流结束时是否还挂着未闭合的工具调用块（上游在块中间提前自停，线上高频故障）。
-   * 返回截断尾部片段（供续写指令引用原文）；null = 无需续写：
-   *   - 普通文本尾巴不是截断；
-   *   - 未闭合块若其实已可解析（完整 JSON 只差闭合标签，区域扫描能救回）→ flush 直接出结果，不浪费续写轮。
-   * 覆盖两种挂起状态：inCall（<tool_call> 块未闭合）、裸 JSON 等待态（命中特征但 JSON 未配对）。
-   */
-  truncatedTail(max = 80) {
-    const pend = String(this.pend || "");
-    const s = pend.trim();
-    if (s.length < 8) return null;
-    if (this.inCall) {
-      return parseToolCallBlock(pend, 0).length ? null : s.slice(-max);
-    }
-    if (this.allowed && BARE_JSON_RE.test(pend)) {
-      const closed = autoCloseJson(repairSmartQuotes(pend));
-      const fixed = closed ? parseToolCallBlock(closed, 0) : parseToolCallBlock(repairSmartQuotes(pend), 0);
-      return fixed.length ? null : s.slice(-max);
-    }
-    return null;
-  }
-
-  _drain(final = false) {
-    const events = [];
-    while (true) {
-      if (this.inResp) {
-        // 模型伪造的 <tool_response> 块：连同内容整体吞掉（不回显、不当正文）
-        const j = this.pend.indexOf(TR_CLOSE);
-        if (j >= 0) {
-          this.pend = this.pend.slice(j + TR_CLOSE.length);
-          this.inResp = false;
-          continue;
-        }
-        if (final || this.pend.length > 65536) {
-          this.pend = ""; this.inResp = false;
-          return events;
-        }
-        return events; // 等更多数据
-      }
-      if (!this.inCall) {
-        const iTC = this.pend.indexOf(TC_OPEN);
-        const iTR = this.pend.indexOf(TR_OPEN);
-        // 裸 JSON 出现在开标签之前（模型把多个调用塞进一个块、或嵌套第二个 <tool_call>）：
-        // 优先走裸 JSON 识别，否则开标签分支会把前面的调用整段当正文吐掉（线上 Windows 样本）
-        if (iTC >= 0 && iTC > 0 && this.allowed && BARE_JSON_RE.test(this.pend.slice(0, iTC))) {
-          const bare = this._tryBareJson(final);
-          if (bare && bare.wait) {
-            const bm = BARE_JSON_RE.exec(this.pend);
-            const before = this.pend.slice(0, bm.index).replace(STRAY_CLOSE_RE, "");
-            if (before) events.push({ type: "text", text: before });
-            this.pend = this.pend.slice(bm.index);
-            return events; // 等更多数据（可能是被切断的裸调用）
-          }
-          if (bare) {
-            for (const e of bare.events) events.push(e);
-            this.pend = this.pend.slice(bare.consumed);
-            continue;
-          }
-        }
-        if (iTR >= 0 && (iTC < 0 || iTR < iTC)) {
-          // 模型复述转录稿：开标签前的正文保留，块本身进入吞噬状态
-          const before = this.pend.slice(0, iTR).replace(STRAY_CLOSE_RE, "");
-          if (before) events.push({ type: "text", text: before });
-          this.pend = this.pend.slice(iTR + TR_OPEN.length);
-          this.inResp = true;
-          continue;
-        }
-        const i = iTC;
-        if (i >= 0) {
-          // 开标签之前的正文：剥掉孤立闭合标签残骸
-          const before = this.pend.slice(0, i).replace(STRAY_CLOSE_RE, "");
-          if (before) events.push({ type: "text", text: before });
-          this.pend = this.pend.slice(i + TC_OPEN.length);
-          this.inCall = true;
-          continue;
-        }
-        // 裸 JSON：模型偶尔不加 <tool_call>，直接把 {"name": "工具名", "arguments": {...}} 当正文吐出来
-        const bare = this._tryBareJson(final);
-        if (bare && bare.wait) {
-          const bm = BARE_JSON_RE.exec(this.pend);
-          const before = this.pend.slice(0, bm.index).replace(STRAY_CLOSE_RE, "");
-          if (before) events.push({ type: "text", text: before });
-          this.pend = this.pend.slice(bm.index);
-          return events; // 等更多数据（可能是被切断的裸调用）
-        }
-        if (bare) {
-          for (const e of bare.events) events.push(e);
-          this.pend = this.pend.slice(bare.consumed);
-          continue;
-        }
-        // 无开标签：保留半截标签、以及可能是裸 JSON 开头的尾巴（否则 '{"name"...' 的首个 '{' 会被当正文吐掉）
-        let keep = final ? 0 : Math.max(tagOverlap(this.pend, TC_OPEN), tagOverlap(this.pend, TC_CLOSE), tagOverlap(this.pend, TR_OPEN));
-        if (!final && this.allowed) {
-          const lb = this.pend.lastIndexOf("{");
-          if (lb >= 0 && this.pend.length - lb <= 40 && !this.pend.slice(lb).includes("}")) {
-            keep = Math.max(keep, this.pend.length - lb);
-          }
-        }
-        const body = this.pend.slice(0, this.pend.length - keep);
-        const tail = this.pend.slice(this.pend.length - keep);
-        const cleaned = body.replace(STRAY_CLOSE_RE, "");
-        if (cleaned) events.push({ type: "text", text: cleaned });
-        this.pend = tail;
-        return events;
-      }
-      const j = this.pend.indexOf(TC_CLOSE);
-      if (j >= 0) {
-        const inner = this.pend.slice(0, j);
-        this.pend = this.pend.slice(j + TC_CLOSE.length);
-        this.inCall = false;
-        const calls = parseToolCallBlock(inner, this.nextIndex);
-        if (calls.length) {
-          for (const c of calls) events.push({ type: "tool_call", call: c });
-          this.nextIndex += calls.length;
-        } else if (inner.trim()) {
-          // 解析不出结构化调用：协议残片给提示并补发空参数调用（保证循环继续），正常正文原样保留
-          if (looksLikeProtocol(inner)) {
-            const fail = toolCallFailure(inner, { closed: true });
-            events.push({ type: "text", text: fail.text });
-            if (fail.name) events.push({ type: "tool_call", call: mkToolCall(fail.name, {}, this.nextIndex++) });
-          } else {
-            events.push({ type: "text", text: TC_OPEN + inner + TC_CLOSE });
-          }
-        }
-        continue;
-      }
-      // 防失控：缓冲超限且无闭合标签，放弃解析（协议残片只给提示）
-      if (final || this.pend.length > 65536) {
-        if (final) return events; // 交给 flush() 处理
-        if (looksLikeProtocol(this.pend)) {
-          const fail = toolCallFailure(this.pend, { closed: false });
-          events.push({ type: "text", text: fail.text });
-          if (fail.name) events.push({ type: "tool_call", call: mkToolCall(fail.name, {}, this.nextIndex++) });
-        } else {
-          events.push({ type: "text", text: TC_OPEN + this.pend });
-        }
-        this.pend = ""; this.inCall = false;
-        return events;
-      }
-      return events; // 等待更多数据
-    }
-  }
-}
-
-/**
- * 从 start 处的 '{' 开始找配对的 '}'（跳过字符串内容）。返回结束下标（含），未闭合返回 -1。
- */
-function scanBalancedJson(s, start) {
-  let depth = 0, inStr = false, esc = false;
-  for (let i = start; i < s.length; i++) {
-    const c = s[i];
-    if (esc) { esc = false; continue; }
-    if (c === "\\") { esc = true; continue; }
-    if (inStr) { if (c === '"') inStr = false; continue; }
-    if (c === '"') { inStr = true; continue; }
-    if (c === "{") depth++;
-    else if (c === "}") { depth--; if (depth === 0) return i + 1; }
-  }
-  return -1;
-}
-
-/** 裸 JSON 工具调用的起始特征（模型偶尔不加 <tool_call> 直接吐 JSON） */
-const BARE_JSON_RE = /\{\s*"(?:name|tool_name|tool_calls|function)"\s*:/;
-
-/**
- * <thinking>/<thought>/<reasoning> 块拆分器：模型偶尔把思考写进正文（而不是 reasoningContent）。
- * 拆出来映射到 reasoning_content，正文才干净；未闭合时标记 unfinishedThinking，
- * 供上层判断"这轮只吐了半截思考"从而自动续写。
- */
-const THINK_TAGS = ["thinking", "thought", "reasoning"];
-class ThinkingSplitter {
-  constructor() { this.buf = ""; this.inThink = false; this.tag = ""; this.unfinishedThinking = false; }
-  feed(chunk) { this.buf += chunk; return this._drain(false); }
-  flush() { const ev = this._drain(true); this.unfinishedThinking = this.inThink; return ev; }
-  reset() { this.buf = ""; this.inThink = false; this.tag = ""; } // 换一轮上游请求时重置，避免沿用上一轮的未闭合状态
-  _drain(final) {
-    const events = [];
-    while (this.buf) {
-      if (!this.inThink) {
-        let best = null;
-        for (const t of THINK_TAGS) {
-          const i = this.buf.toLowerCase().indexOf(`<${t}>`);
-          if (i >= 0 && (!best || i < best.i)) best = { i, t };
-        }
-        if (best) {
-          const before = this.buf.slice(0, best.i);
-          if (before) events.push({ type: "content", text: before });
-          this.buf = this.buf.slice(best.i + best.t.length + 2);
-          this.inThink = true; this.tag = best.t;
-          continue;
-        }
-        const keep = final ? 0 : Math.max(0, ...THINK_TAGS.map((t) => tagOverlap(this.buf, `<${t}>`)));
-        const body = this.buf.slice(0, this.buf.length - keep);
-        if (body) events.push({ type: "content", text: body });
-        this.buf = this.buf.slice(this.buf.length - keep);
-        return events;
-      }
-      const close = `</${this.tag}>`;
-      const i = this.buf.toLowerCase().indexOf(close);
-      if (i >= 0) {
-        const inner = this.buf.slice(0, i);
-        if (inner) events.push({ type: "reasoning", text: inner });
-        this.buf = this.buf.slice(i + close.length);
-        this.inThink = false; this.tag = "";
-        continue;
-      }
-      events.push({ type: "reasoning", text: this.buf }); // 未闭合也先吐（保持流式）
-      this.buf = "";
-      return events;
-    }
-    return events;
-  }
-}
+const ToolCallExtractor = PureToolCallExtractor;
+const ThinkingSplitter = PureThinkingSplitter;
+const parseToolCallBlock = pureParseToolCallBlock;
 
 // 供离线回归测试使用（真实模型输出样本 → 结构化调用）
 __internals.parseToolCallBlock = parseToolCallBlock;
@@ -1358,6 +413,8 @@ __internals.parseToolChoice = parseToolChoice;
 __internals.renderToolChoiceDirective = renderToolChoiceDirective;
 __internals.renderDialogue = renderDialogue;
 __internals.looksTruncatedStop = looksTruncatedStop;
+__internals.safeWrite = safeWrite;
+__internals.dedupeContinuation = dedupeContinuation;
 __internals.stripLeadEscapes = stripLeadEscapes;
 __internals.continuationDirective = continuationDirective;
 
@@ -1376,11 +433,13 @@ function stripLeadEscapes(text) {
  *  - 代码围栏 ``` 数量为奇数 → 必然截断
  *  - 无句读结尾，且思考量远超正文（长思考后只吐出一小段） → 截断
  */
-function looksTruncatedStop(content, reasoning) {
+function looksTruncatedStop(content, reasoning, opts = {}) {
   const body = String(content || "").trim();
   if (!body) return false;
+  if (opts && (opts.hasTools || opts.forbidHeuristic)) return false;
   const fences = (body.match(/```/g) || []).length;
   if (fences % 2 === 1) return true; // 围栏没闭合 → 必然截断
+  if (/[}\]]$/.test(body)) return false; // 闭合 JSON / 数组 / 对象结构结尾 → 禁止标点启发式续写
   if (/[。！？…：；.!?;:）》】」'"`（(]$/.test(body)) return false; // 句读/闭合结尾 → 视为完整
   return String(reasoning || "").length > 200 && body.length < 120; // 长思考后只吐一小段、无句读 → 截断
 }
@@ -1479,9 +538,31 @@ function estimateCacheChars(key, prompt) {
   return hit;
 }
 
+function safeEnd(res) {
+  if (!res || res.destroyed || res.writableEnded) return false;
+  try { res.end(); return true; } catch { return false; }
+}
+
 function oaiError(res, status, message, type = "invalid_request_error", code = null) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify({ error: { message, type, code } }));
+  if (!res || res.destroyed || res.writableEnded) return;
+  if (res.headersSent) { safeEnd(res); return; }
+  try {
+    res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: { message: String(message || "错误"), type, code } }));
+  } catch { /* socket 已断开 */ }
+}
+
+async function* wrapPrefetchedIterator(it, first) {
+  try {
+    if (first && !first.done) yield first.value;
+    while (true) {
+      const n = await it.next();
+      if (n.done) break;
+      yield n.value;
+    }
+  } finally {
+    try { await it.return?.(); } catch { /* 上游已关闭 */ }
+  }
 }
 
 function readBody(req, limit = 32 * 1024 * 1024) {
@@ -1498,14 +579,30 @@ function readBody(req, limit = 32 * 1024 * 1024) {
   });
 }
 
+function parsedIncludeUsage(parsed, config) {
+  if (parsed && parsed.stream_options && typeof parsed.stream_options.include_usage === "boolean") {
+    return parsed.stream_options.include_usage;
+  }
+  return config.includeUsage === true;
+}
+
+function parsedForbidProse(parsed) {
+  const rf = parsed?.response_format;
+  if (!rf) return false;
+  const type = typeof rf === "string" ? rf : rf.type;
+  return type === "json_object" || type === "json_schema" || type === "json";
+}
+
 /* ---------------- 对话处理 ---------------- */
 
 async function handleChat(req, res, body, deps) {
   const { config, tokens, upstream, log } = deps;
   const t0 = Date.now();
   let messages, modelObj, dialogue, think, webSearch, stream, sessionId, tools = [], choice = { forced: "", required: false };
+  let parsedBody = {};
   try {
     const parsed = JSON.parse(body || "{}");
+    parsedBody = parsed;
     messages = Array.isArray(parsed.messages) ? parsed.messages : null;
     if (!messages || !messages.length) throw new UpstreamError("缺少 messages", { status: 400 });
     modelObj = resolveModel(parsed.model || config.defaultModel);
@@ -1532,7 +629,9 @@ async function handleChat(req, res, body, deps) {
       if (directive) dialogue += directive;
     }
     if (dialogue.length > modelObj.maxInput) {
-      throw new UpstreamError(`输入长度 ${dialogue.length} 超过模型上限 ${modelObj.maxInput} 字符`, { status: 400 });
+      const bigger = MODELS.filter((m) => m.maxInput > modelObj.maxInput).sort((a, b) => b.maxInput - a.maxInput)[0];
+      const suggest = bigger ? `；建议切换更大上下文预算模型（如 ${bigger.id}（${bigger.name}，预算 ${bigger.maxInput} 字符）），或精简历史消息后重试` : "；请精简历史消息后重试";
+      throw new UpstreamError(`输入长度 ${dialogue.length} 字符超过模型 ${modelObj.name} 会话上下文预算上限 ${modelObj.maxInput} 字符${suggest}`, { status: 400 });
     }
   } catch (e) {
     return oaiError(res, e.status || 400, e.message);
@@ -1555,30 +654,38 @@ async function handleChat(req, res, body, deps) {
   const cachePrefixTokens = cacheHitChars > 0 ? estTokensText(dialogue.slice(0, cacheHitChars)) : 0;
   const cacheTokens = cachePrefixTokens >= CACHE_MIN_TOKENS ? cachePrefixTokens : 0;
 
-  // 客户端断开 → 中止上游。
-  // 超时策略：空闲超时（上游 3 分钟无新数据视为卡死）+ 30 分钟总时长硬上限。
-  // 不用固定总超时——长思考流（30k+ 字 reasoning）总时长常超 5 分钟但数据持续到达，属正常流。
-  const abort = new AbortController();
-  res.on("close", () => { if (!res.writableEnded) abort.abort(); });
-  let abortReason = "";
-  const failWith = (reason) => { abortReason = reason; abort.abort(); };
-  const IDLE_TIMEOUT_MS = 3 * 60 * 1000;
-  const HARD_LIMIT_MS = 30 * 60 * 1000;
-  let idleTimer = null;
-  const armIdle = () => {
-    if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => failWith(`上游 ${IDLE_TIMEOUT_MS / 1000}s 无新数据（疑似卡死），已中止`), IDLE_TIMEOUT_MS);
-  };
-  const hardTimer = setTimeout(() => failWith(`总时长超过 ${HARD_LIMIT_MS / 60000} 分钟硬上限，已中止`), HARD_LIMIT_MS);
-  const clearTimers = () => { clearTimeout(hardTimer); if (idleTimer) clearTimeout(idleTimer); };
-  armIdle();
+  // 非图片附件显式拦截：绝不静默忽略 PDF/文件块
+  const nonImage = findNonImageAttachment(messages);
+  if (nonImage) {
+    return oaiError(res, 400, nonImage);
+  }
 
-  // 视觉：提取 OpenAI image_url → 上传云盘（sha256 去重/秒传）→ attachment。
-  // 上传失败降级为纯文本对话（图片部分丢弃但流程不中断），并把原因写进会话日志
-  let imageMetas = [], imageError = "", imageDropped = 0;
+  // 视觉模型门禁与回退：提取图片 URL（在启动超时定时器之前处理，避免图片阶段 return 遗留定时器）
+  let effectiveModelObj = modelObj;
   const rawImageUrls = extractImageUrls(messages, !!sessionId);
+  const extraHeaders = {};
+  if (rawImageUrls.length && !modelObj.vision) {
+    if (VISION_POLICY === "fallback" || VISION_POLICY === "auto") {
+      const fbModel = resolveModel(DEFAULT_VISION_MODEL) || MODELS.find((m) => m.vision);
+      if (fbModel?.vision) {
+        effectiveModelObj = fbModel;
+        extraHeaders["x-lingxi-model-fallback"] = `${modelObj.id} -> ${fbModel.id}`;
+        log(`[chat] 视觉回退：模型 ${modelObj.id} 不支持识图，自动切换为 ${fbModel.id}（x-lingxi-model-fallback）`);
+      }
+    }
+    if (!effectiveModelObj.vision) {
+      const visionIds = MODELS.filter((m) => m.vision).map((m) => m.id).join(", ");
+      return oaiError(
+        res, 400,
+        `模型 ${modelObj.id}（${modelObj.name}）不支持视觉/图片识别。支持视觉的模型有：${visionIds}。请改用上述视觉模型，或在 config.json 设置 visionPolicy="fallback" 开启自动回退到视觉模型。`
+      );
+    }
+  }
+
+  let imageMetas = [], imageError = "", imageDropped = 0;
+  let pendingImageBudgetError = null;
   {
-    // 同一张图在历史里出现多次（zcode 每轮重发全量历史）→ 按 URL 去重；超出上限只保留最近 N 张
+    // 同一张图在历史里出现多次（agent 每轮重发全量历史）→ 按 URL 去重；超出上限只保留最近 N 张
     const seen = new Set();
     const uniq = [];
     for (const url of rawImageUrls) {
@@ -1586,34 +693,78 @@ async function handleChat(req, res, body, deps) {
     }
     const capped = uniq.slice(-IMAGE_MAX_PER_REQUEST);
     imageDropped = uniq.length - capped.length;
-    try {
-      let idx = 0;
-      for (const url of capped) {
-        idx++;
-        const { buffer, mime, ext } = await decodeImageUrl(url);
-        if (buffer.length > IMAGE_MAX_BYTES) throw new UpstreamError(`图片超过 ${Math.round(IMAGE_MAX_BYTES / 1048576)}MB 上限（${buffer.length} 字节）`, { status: 400 });
-        if (!buffer.length) throw new UpstreamError("图片内容为空", { status: 400 });
-        const name = `gateway-${Date.now()}-${idx}.${ext}`;
-        imageMetas.push(await uploadImage({ buffer, mime, name }));
+    if (capped.length) {
+      try {
+        for (let idx = 0; idx < capped.length; idx++) {
+          const { buffer, mime, ext } = await decodeImageUrl(capped[idx]);
+          const name = `gateway-${Date.now()}-${idx + 1}.${ext}`;
+          imageMetas.push(await uploader.uploadImage({ buffer, mime, ext, name }));
+        }
+        log(`[chat] 图片上传 ${imageMetas.length} 张${imageDropped ? `（历史共 ${uniq.length} 张，超出上限丢弃最早 ${imageDropped} 张）` : ""}：${imageMetas.map((i) => `${i.name}(${Math.round(i.size / 1024)}KB)`).join(", ")}`);
+      } catch (e) {
+        // 坏图 / 魔数不符 / SSRF 拦截 / 云盘上传失败不再静默丢图（避免用户误以为模型看了图实际没看）：
+        // 显式返回明确 HTTP 错误，客户端知情。如需旧版容错行为可在 config.json 设 imageErrorPolicy="text-fallback"。
+        imageError = String(e.message || e).slice(0, 240);
+        imageMetas = [];
+        const policy = opts.imageErrorPolicy || config.imageErrorPolicy || "reject";
+        // 凭据失效（401/403）属于账号级鉴权故障，绝不按图片降级策略吞掉或改写成 400
+        if (e.status === 401 || e.status === 403) {
+          return oaiError(res, e.status, imageError, "authentication_error");
+        }
+        if (policy === "text-fallback") {
+          log(`[chat] 图片处理失败（imageErrorPolicy=text-fallback），降级纯文本：${imageError}`);
+        } else {
+          log(`[chat] 图片处理失败，拒绝请求（防止静默丢图）：${imageError}`);
+          return oaiError(res, e.status && e.status >= 400 && e.status < 500 ? e.status : 400, `图片处理失败：${imageError}`);
+        }
       }
-      log(`[chat] 图片上传 ${imageMetas.length} 张${imageDropped ? `（历史共 ${uniq.length} 张，超出上限丢弃最早 ${imageDropped} 张）` : ""}：${imageMetas.map((i) => `${i.name}(${Math.round(i.size / 1024)}KB)`).join(", ")}`);
-      // 上游多模态总预算：对话过长时图片必被拒（参数错误）——主动省略并给模型留透明提示
-      if (imageMetas.length && dialogue.length > IMAGE_MAX_DIALOGUE_CHARS) {
-        const omitted = imageMetas.length;
+    }
+    // 上游多模态总预算（仅当显式配置了 imageMaxDialogueChars > 0 时启用；0 表示按模型 maxInput 预算控制）
+    if (imageMetas.length && IMAGE_MAX_DIALOGUE_CHARS > 0 && dialogue.length > IMAGE_MAX_DIALOGUE_CHARS) {
+      const omitted = imageMetas.length;
+      if (STRICT_IMAGE_BUDGET) {
+        pendingImageBudgetError = `对话长度 ${dialogue.length} 字符超过多模态预算上限 ${IMAGE_MAX_DIALOGUE_CHARS} 字符（strictImageBudget 严格模式），未发送 ${omitted} 张图片。请缩短对话或开启非严格模式后重试。`;
+        log(`[chat] 多模态预算严格模式拦截：${pendingImageBudgetError}`);
+      } else {
         imageMetas = [];
         imageDropped += omitted;
         dialogue += `\n\n（系统提示：本次对话内容过长（${dialogue.length} 字符），消息中附带的 ${omitted} 张图片未能随本次请求送达，请基于文字内容继续；若视觉信息必不可少，请让用户缩短对话后重发。）`;
-        log(`[chat] 对话 ${dialogue.length} 字符超多模态预算（${IMAGE_MAX_DIALOGUE_CHARS}），省略 ${omitted} 张图片按纯文本继续`);
+        extraHeaders["x-lingxi-warning"] = "images-dropped-dialogue-too-long";
+        log(`[chat] 警告：对话 ${dialogue.length} 字符超多模态预算（${IMAGE_MAX_DIALOGUE_CHARS}），省略 ${omitted} 张图片按纯文本继续（x-lingxi-warning: images-dropped-dialogue-too-long）`);
       }
-    } catch (e) {
-      imageError = String(e.message || e).slice(0, 200);
-      log(`[chat] 图片上传失败，按纯文本继续：${imageError}`);
-      imageMetas = [];
     }
   }
+  if (pendingImageBudgetError) {
+    return oaiError(res, 400, pendingImageBudgetError);
+  }
+
+  // 客户端断开 → 中止上游。
+  // 超时策略：空闲超时（上游 3 分钟无新数据视为卡死）+ 30 分钟总时长硬上限。
+  const abort = new AbortController();
+  res.on("close", () => { if (!res.writableEnded) abort.abort(); });
+  let abortReason = "";
+  const failWith = (reason) => { abortReason = reason; abort.abort(); };
+  const IDLE_TIMEOUT_MS = 3 * 60 * 1000;
+  const HARD_LIMIT_MS = 30 * 60 * 1000;
+  let idleTimer = null;
+  let pingTimer = null;
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => failWith(`上游 ${IDLE_TIMEOUT_MS / 1000}s 无新数据（疑似卡死），已中止`), IDLE_TIMEOUT_MS);
+    idleTimer.unref?.();
+  };
+  const hardTimer = setTimeout(() => failWith(`总时长超过 ${HARD_LIMIT_MS / 60000} 分钟硬上限，已中止`), HARD_LIMIT_MS);
+  hardTimer.unref?.();
+  const clearTimers = () => {
+    clearTimeout(hardTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (pingTimer) clearInterval(pingTimer);
+  };
+  res.on("error", () => { try { abort.abort(); } catch { /* ignore */ } });
+  armIdle();
 
   const chatOpts = {
-    model: modelObj.id,
+    model: effectiveModelObj.id,
     think,
     dialogue,
     sessionId: String(sessionId),
@@ -1644,6 +795,11 @@ async function handleChat(req, res, body, deps) {
   let toolCallCount = 0;
   let toolChars = 0; // 工具调用（名字+参数 JSON）的字符数：计入 completion 用量，否则带工具的轮次 completion=0、TPS 显示为 0
   let lastFinish = "";
+  const toolRepairMaxRetries = deps.toolRepairRetries != null ? deps.toolRepairRetries : (config.toolRepairRetries != null ? config.toolRepairRetries : 2);
+  let toolRepairCount = 0;
+  // include_usage 严格门控：请求显式指定优先，否则看网关配置（默认 false）
+  const includeUsage = parsedIncludeUsage(parsedBody, config);
+  const forbidProseHeuristic = parsedForbidProse(parsedBody);
 
   /* ---- 会话全量日志（data/sessions/）：逐轮往返追踪 ---- */
   const sess = config.sessionLog === false ? null : {
@@ -1655,7 +811,7 @@ async function handleChat(req, res, body, deps) {
     promptChars: dialogue.length,
     images: [], // 上传成功的图片附件（fileId/name/size）；imageError 记录降级原因
     dialogue, // 完整上游输入（渲染后的对话 + 工具说明）
-    rounds: [], // 每次 /chat/v2/add 往返一条：{ kind, note, out, reasoning, finish, ms }
+    rounds: [], // 每次上游对话往返一条：{ kind, note, out, reasoning, finish, ms }
   };
   let curRound = null;
   let roundNote = ""; // 下一轮对话相对基础 dialogue 的附加指令（续写/强制/催促），beginRound 消费后清空
@@ -1714,53 +870,99 @@ async function handleChat(req, res, body, deps) {
     });
   };
   const baseChunk = (delta, extra = {}) => ({
-    id, object: "chat.completion.chunk", created, model: modelObj.id, choices: [{ index: 0, delta, finish_reason: null, ...extra }],
+    id, object: "chat.completion.chunk", created, model: effectiveModelObj.id, choices: [{ index: 0, delta, finish_reason: null, ...extra }],
   });
   // 上游偶尔只吐半截思考就停（finishReason=stop 却戛然而止）；此时追加此提示重试一次
   const NUDGE_TEXT = "\n\n（系统提示：你上一条回复只有思考、没有实际输出。请继续完成任务；若还需要操作，请立即发起工具调用。）";
 
+  let completedStop = false; // 整个响应是否以正常 stop 收尾（未收到 stop 绝不谎报 stop）
   try {
     if (!stream) {
       let toolCallsOut = [];
       let attemptDialogue = dialogue;
+      let prevReasoning = "";
       for (let attempt = 0; attempt < 3; attempt++) {
+        const thisKind = attempt === 0 ? "initial" : (roundKind || "retry");
         const opts = { ...chatOpts, dialogue: attemptDialogue };
-        beginRound(attempt === 0 ? "initial" : (roundKind || "retry"), attempt === 0 ? "" : roundNote);
-        for await (const ev of upstream.chat(opts)) {
-          collect(ev);
-          armIdle();
+        beginRound(thisKind, attempt === 0 ? "" : roundNote);
+        let roundContent = "", roundReasoning = "", roundSawStop = false, roundIncomplete = false, roundFinish = "";
+        const it = upstream.chat(opts)[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            const { value: ev, done } = await it.next();
+            if (done) break;
+            armIdle();
+            if (ev?._gw?.incomplete) { roundIncomplete = true; continue; }
+            collect(ev, { textInto: false });
+            const fr = ev.data?.flowResult || {};
+            if (fr.outContent) roundContent += fr.outContent;
+            if (fr.reasoningContent) roundReasoning += fr.reasoningContent;
+            if (fr.finishReason) roundFinish = fr.finishReason;
+            if (fr.finishReason === "stop") { roundSawStop = true; break; }
+          }
+        } finally {
+          try { await it.return?.(); } catch { /* 已结束 */ }
         }
         endRound();
-        // 把写进正文的 <thinking> 拆到 reasoning，正文才算"真输出"
+
+        const isContinuation = thisKind === "prose-continuation";
+        // 把本轮正文里的 <thinking> 拆到 reasoning
         const sp = new ThinkingSplitter();
-        const spell = [...sp.feed(content), ...sp.flush()];
-        content = stripLeadEscapes(spell.filter((e) => e.type === "content").map((e) => e.text).join(""));
-        reasoning += spell.filter((e) => e.type === "reasoning").map((e) => e.text).join("");
+        const spell = [...sp.feed(roundContent), ...sp.flush()];
+        let cleanRound = stripLeadEscapes(spell.filter((e) => e.type === "content").map((e) => e.text).join(""));
+        const roundThink = spell.filter((e) => e.type === "reasoning").map((e) => e.text).join("");
+
+        if (isContinuation) {
+          cleanRound = dedupeContinuation(content, cleanRound);
+          content = content + cleanRound;
+          reasoning = prevReasoning + (roundThink ? "\n" + roundThink : "");
+        } else {
+          content = cleanRound;
+          reasoning = prevReasoning + (prevReasoning && roundReasoning ? "\n" : "") + roundReasoning + roundThink;
+        }
+        prevReasoning = reasoning;
+        lastFinish = roundIncomplete ? "" : roundFinish;
+        completedStop = roundSawStop && !roundIncomplete;
+
         // 工具调用提取（非流式）：从全文中提取 <tool_call> 块转为结构化 tool_calls
         toolCallsOut = [];
         if (tools.length) {
-          const extractor = new ToolCallExtractor(allowedTools, canAlias);
+          const extractor = new ToolCallExtractor(allowedTools, canAlias, { captureDir: deps.captureDir });
           let events = [...extractor.feed(content)];
-          // 上游在 <tool_call> 块中间提前自停（finishReason=stop 但 JSON 未闭合）：
-          // 定向追加一轮"补全该调用"的续写，输出喂进同一个提取器再收尾，把完整参数救回来
-          const truncTail = extractor.truncatedTail();
-          if (truncTail && attempt < 2) {
-            log(`[chat] 工具调用被截断（块尾「${truncTail.slice(-40)}」），自动续写补全`);
+          let repairAttempt = 0;
+          while (extractor.truncatedTail() && repairAttempt < toolRepairMaxRetries) {
+            const truncTail = extractor.truncatedTail();
+            repairAttempt++;
+            log(`[chat] 工具调用被截断（块尾「${truncTail.slice(-40)}」），第 ${repairAttempt} 次自动续写补全`);
             beginRound("tool-repair", shortNote(toolContinuationDirective(truncTail)));
-            let extra = "";
-            for await (const ev of upstream.chat({ ...chatOpts, dialogue: dialogue + toolContinuationDirective(truncTail) })) {
-              collect(ev, { textInto: false }); // 续写是隐藏修复轮：不并入正文/思考，只取输出
-              armIdle();
-              const fr = ev.data?.flowResult || {};
-              if (fr.outContent) extra += fr.outContent;
-              if (fr.finishReason === "stop") break;
+            let extra = "", repairSawStop = false;
+            const rit = upstream.chat({ ...chatOpts, dialogue: dialogue + toolContinuationDirective(truncTail) })[Symbol.asyncIterator]();
+            try {
+              while (true) {
+                const { value: ev, done } = await rit.next();
+                if (done) break;
+                collect(ev, { textInto: false });
+                armIdle();
+                if (ev?._gw?.incomplete) continue;
+                const fr = ev.data?.flowResult || {};
+                if (fr.outContent) extra += fr.outContent;
+                if (fr.finishReason === "stop") { repairSawStop = true; break; }
+              }
+            } finally {
+              try { await rit.return?.(); } catch { /* 已结束 */ }
             }
             endRound();
-            events.push(...extractor.feed(extra));
+            if (repairSawStop) completedStop = true;
+            events.push(...extractor.feedContinuation(extra));
+            events.push(...extractor.endContinuationRound());
           }
-          events.push(...extractor.flush());
+          events.push(...extractor.finishStreaming());
           content = events.filter((e) => e.type === "text").map((e) => e.text).join("");
-          toolCallsOut = events.filter((e) => e.type === "tool_call").map((e) => normalizeToolCall(e.call)).filter(Boolean);
+          toolCallsOut = events.filter((e) => e.type === "tool_call").map((e, i) => {
+            const c = normalizeToolCall(e.call);
+            if (c) c.index = i;
+            return c;
+          }).filter(Boolean);
           toolCallCount = toolCallsOut.length;
           sessToolCalls.length = 0;
           sessToolCalls.push(...toolCallsOut);
@@ -1771,14 +973,16 @@ async function handleChat(req, res, body, deps) {
           log("[chat] tool_choice 强制但未发起工具调用，丢弃纯文字回复并重试一次");
           content = "";
           reasoning = "";
+          prevReasoning = "";
+          completedStop = false;
           attemptDialogue = dialogue + "\n\n（系统提示：你上一轮没有发起工具调用，违反了强制要求。本轮必须首先输出 <tool_call> 块调用工具，不要再输出任何纯文字内容。）";
           roundNote = "tool_choice 强制重试指令";
           roundKind = "tool-choice-forced";
           continue;
         }
-        // 句中截断（长思考后短正文、无句读结尾 / 围栏未闭合）：自动续写并拼回同一份回复
-        if (attempt < 2 && !toolCallsOut.length && looksTruncatedStop(content, reasoning)) {
-          log(`[chat] 疑似句中截断（思考 ${reasoning.length} 字 / 正文 ${content.trim().length} 字、无句读结尾），自动续写`);
+        // 句中截断（围栏未闭合 / 长思考后短正文无句读结尾）：自动续写并拼回同一份回复（含重叠去重）
+        if (attempt < 2 && completedStop && !toolCallsOut.length && looksTruncatedStop(content, reasoning, { hasTools: tools.length > 0, forbidHeuristic: forbidProseHeuristic })) {
+          log(`[chat] 疑似句中截断（思考 ${reasoning.length} 字 / 正文 ${content.trim().length} 字），自动续写`);
           attemptDialogue = dialogue + continuationDirective(content);
           roundNote = shortNote(continuationDirective(content));
           roundKind = "prose-continuation";
@@ -1789,65 +993,172 @@ async function handleChat(req, res, body, deps) {
         if (produced || !tools.length || attempt === 2) break;
         log("[chat] 空回复（只有思考），自动续写一次");
         content = "";
+        prevReasoning = reasoning; // 保留已拆分出的思考内容映射到 reasoning_content，不因正文重试而丢弃
+        completedStop = false;
         attemptDialogue = dialogue + NUDGE_TEXT;
         roundNote = shortNote(NUDGE_TEXT);
         roundKind = "nudge";
       }
       clearTimers();
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...(sidOut ? { "x-139-session-id": sidOut } : {}) });
-      res.end(JSON.stringify({
-        id, object: "chat.completion", created, model: modelObj.id,
-        choices: [{
-          index: 0,
-          message: {
-            role: "assistant",
-            ...(content.trim() ? { content: content.trim() } : { content: null }),
-            ...(reasoning ? { reasoning_content: reasoning } : {}),
-            ...(toolCallsOut.length ? { tool_calls: toolCallsOut } : {}),
-          },
-          finish_reason: toolCallsOut.length ? "tool_calls" : "stop",
-        }],
-        usage: usageBlock(),
-        x_139: { session_id: sidOut, model_used: modelUsed, statement, citations, elapsed_ms: Date.now() - t0, usage_source: usageSource, cache_estimate_tokens: cacheTokens, cache_prefix_tokens: cachePrefixTokens },
-      }));
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...(sidOut ? { "x-139-session-id": sidOut } : {}), ...extraHeaders });
+        res.end(JSON.stringify({
+          id, object: "chat.completion", created, model: effectiveModelObj.id,
+          choices: [{
+            index: 0,
+            message: {
+              role: "assistant",
+              ...(content.trim() ? { content: content.trim() } : { content: null }),
+              ...(reasoning ? { reasoning_content: reasoning } : {}),
+              ...(toolCallsOut.length ? { tool_calls: toolCallsOut } : {}),
+            },
+            finish_reason: toolCallsOut.length ? "tool_calls" : (completedStop ? "stop" : "length"),
+          }],
+          usage: usageBlock(),
+          x_139: { session_id: sidOut, model_used: modelUsed, statement, citations, elapsed_ms: Date.now() - t0, usage_source: usageSource, cache_estimate_tokens: cacheTokens, cache_prefix_tokens: cachePrefixTokens },
+        }));
+      }
+      lastFinish = toolCallsOut.length ? "tool_calls" : (completedStop ? "stop" : "length");
       finalize();
       return;
     }
 
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
+    // 预取首个上游事件：在发送 HTTP 响应头之前暴露流前 401/429/400 等错误，保证流前配额/鉴权返回真实 HTTP 状态码。
+    // 首包拉取期间提前开放 SSE 响应头以便发送 `: PING` 注释保活（客户端必须真正收到 : PING）：
+    // 策略：等待首事件但设置一个极短的无头窗口（默认 120ms 内若未到首事件且未发生流前错误，先开 200 SSE 头发 PING；
+    // 若立即到达 preError（Mock/上游 429/401 直接 HTTP 拒绝，几毫秒内即响应），在无头窗口内就直接返回真实 HTTP 状态码）。
+    const pingMs = Number(deps.pingIntervalMs) > 0 ? Number(deps.pingIntervalMs) : 15000;
+    const preHeaderGraceMs = pingMs < 1000 ? Math.max(30, Math.floor(pingMs * 0.8)) : 5000;
+    let sseHeaderOpened = false;
+    const openSseHeaders = () => {
+      if (sseHeaderOpened || res.destroyed || res.writableEnded) return;
+      sseHeaderOpened = true;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        ...extraHeaders,
+      });
+      safeWrite(res, `data: ${JSON.stringify(baseChunk({ role: "assistant", content: "" }))}\n\n`);
+      if (!pingTimer) {
+        pingTimer = setInterval(() => {
+          if (res.destroyed || res.writableEnded) { clearInterval(pingTimer); pingTimer = null; return; }
+          safeWrite(res, ": PING\n\n");
+        }, pingMs);
+        pingTimer.unref?.();
+      }
+    };
+
+    let attemptDialogue = dialogue;
+    let preStreamer = null; // { it, first }
+    const startRoundStream = async (dlg, isFirstRound) => {
+      const it = upstream.chat({ ...chatOpts, dialogue: dlg })[Symbol.asyncIterator]();
+      let first;
+      try {
+        first = await it.next();
+      } catch (err) {
+        try { await it.return?.(); } catch { /* ignore */ }
+        throw err;
+      }
+      return { it, first };
+    };
+
+    // 首轮预取 + 无头等待窗口（兼顾「流前 429/401 返回真实 HTTP 码」与「慢首包 PING 保活」）
+    const round0Promise = startRoundStream(attemptDialogue, true);
+    round0Promise.catch(() => {}); // 防止 promise 在超时分支触发前无人接管的 unhandledRejection
+    let graceTimer = null;
+    const gracePromise = new Promise((resolve) => {
+      graceTimer = setTimeout(() => resolve("grace-expired"), preHeaderGraceMs);
+      graceTimer.unref?.();
     });
-    res.write(`data: ${JSON.stringify(baseChunk({ role: "assistant", content: "" }))}\n\n`);
+    const graceResult = await Promise.race([
+      round0Promise.then((v) => ({ tag: "ready", v }), (e) => ({ tag: "error", e })),
+      gracePromise.then(() => ({ tag: "grace" })),
+    ]);
+    if (graceTimer) clearTimeout(graceTimer);
+
+    if (graceResult.tag === "error") throw graceResult.e; // 流前错误在 headers 未发送时 → 外层 catch 用真实 status 返回 oaiError
+    if (graceResult.tag === "ready") {
+      preStreamer = graceResult.v;
+      openSseHeaders();
+    } else {
+      openSseHeaders();
+      preStreamer = await round0Promise; // 若此处 reject 则 headers 已发 → 外层 catch 写流内 error 帧
+    }
 
     // 工具调用提取（流式）：正文经 ToolCallExtractor，<tool_call> 块转结构化 delta.tool_calls
-    const extractor = tools.length ? new ToolCallExtractor(allowedTools, canAlias) : null;
+    const extractor = tools.length ? new ToolCallExtractor(allowedTools, canAlias, { captureDir: deps.captureDir }) : null;
     let sawToolCall = false;
+    let nextOutToolIndex = 0;
     const emitTextEvents = (events) => {
       for (const e of events) {
         if (e.type === "text" && e.text) {
-          res.write(`data: ${JSON.stringify(baseChunk({ content: e.text }))}\n\n`);
+          safeWrite(res, `data: ${JSON.stringify(baseChunk({ content: e.text }))}\n\n`);
         } else if (e.type === "tool_call") {
           const call = normalizeToolCall(e.call);
           if (!call) continue;
+          call.index = nextOutToolIndex++;
+          call.id = call.id || "call_139_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+          try {
+            const parsedArgs = JSON.parse(typeof call.function.arguments === "string" ? call.function.arguments : "{}");
+            call.function.arguments = JSON.stringify(parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs) ? parsedArgs : {});
+          } catch { call.function.arguments = "{}"; }
           sawToolCall = true;
           toolCallCount++;
           toolChars += (call.function?.name?.length || 0) + (call.function?.arguments?.length || 0);
           sessToolCalls.push(call);
-          res.write(`data: ${JSON.stringify(baseChunk({ tool_calls: [call] }))}\n\n`);
+          safeWrite(res, `data: ${JSON.stringify(baseChunk({ tool_calls: [call] }))}\n\n`);
         }
       }
     };
 
     let citationsSent = false;
     const splitter = new ThinkingSplitter();
-    let leadStripped = false; // 首段正文的字面 "\n\n" 转义残影只剥一次
-    // 把 <thinking> 写进正文的情况拆出来：思考走 reasoning_content，正文才参与工具解析
+    let leadStripped = false;
+    let curRoundKind = "initial";
+    // 流式续写重叠缓冲：prose-continuation 轮开头先攒最多 256 字符与已输出正文尾部比对去重，避免重发重复片段
+    let contOverlapBuf = "";
+    let contOverlapDone = false;
+    let emittedTail = "";
+
+    const pushBodyText = (txt) => {
+      if (!txt) return;
+      emittedTail = (emittedTail + txt).slice(-512);
+      if (curRoundKind === "prose-continuation" && !contOverlapDone) {
+        contOverlapBuf += txt;
+        if (contOverlapBuf.length < 128) return; // 等攒够窗口再判断（首轮 <128 字重叠也能在轮末统一去重）
+        const deduped = dedupeContinuation(emittedTailSnapshot, contOverlapBuf, 16);
+        contOverlapDone = true;
+        contOverlapBuf = "";
+        feedBodyDirect(deduped);
+        return;
+      }
+      feedBodyDirect(txt);
+    };
+    let emittedTailSnapshot = "";
+    const feedBodyDirect = (txt) => {
+      if (!txt) return;
+      content += txt;
+      if (extractor) {
+        const evs = curRoundKind === "tool-repair" ? extractor.feedContinuation(txt) : extractor.feed(txt);
+        emitTextEvents(evs);
+      } else {
+        safeWrite(res, `data: ${JSON.stringify(baseChunk({ content: txt }))}\n\n`);
+      }
+    };
+    const flushContOverlap = () => {
+      if (contOverlapBuf) {
+        const out = dedupeContinuation(emittedTailSnapshot, contOverlapBuf, 16);
+        contOverlapBuf = "";
+        contOverlapDone = true;
+        feedBodyDirect(out);
+      }
+    };
+
     const applySplit = (se) => {
       if (se.type === "reasoning") {
         reasoning += se.text;
-        res.write(`data: ${JSON.stringify(baseChunk({ reasoning_content: se.text }))}\n\n`);
+        safeWrite(res, `data: ${JSON.stringify(baseChunk({ reasoning_content: se.text }))}\n\n`);
         return;
       }
       if (!leadStripped) {
@@ -1855,50 +1166,98 @@ async function handleChat(req, res, body, deps) {
         if (stripped !== se.text) se = { ...se, text: stripped };
         if (se.text.trim()) leadStripped = true;
       }
-      content += se.text;
-      if (extractor) emitTextEvents(extractor.feed(se.text));
-      else if (se.text) res.write(`data: ${JSON.stringify(baseChunk({ content: se.text }))}\n\n`);
+      pushBodyText(se.text);
     };
     const feedOut = (txt) => { for (const se of splitter.feed(txt)) applySplit(se); };
 
-    let attemptDialogue = dialogue;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const contentAtStart = content.length;
+      const contentAtStart = content.length + contOverlapBuf.length;
       const callsAtStart = toolCallCount;
-      beginRound(attempt === 0 ? "initial" : (roundKind || "retry"), attempt === 0 ? "" : roundNote);
-      for await (const ev of upstream.chat({ ...chatOpts, dialogue: attemptDialogue })) {
-        armIdle();
-        const hadCitations = citations.length > 0;
-        collect(ev, { textInto: false });
-        const fr = ev.data?.flowResult || {};
-        if (fr.reasoningContent) {
-          reasoning += fr.reasoningContent;
-          res.write(`data: ${JSON.stringify(baseChunk({ reasoning_content: fr.reasoningContent }))}\n\n`);
+      const thisKind = attempt === 0 ? "initial" : (roundKind || "retry");
+      curRoundKind = thisKind;
+      if (thisKind === "prose-continuation") {
+        emittedTailSnapshot = content.slice(-512);
+        contOverlapBuf = "";
+        contOverlapDone = false;
+      } else {
+        contOverlapBuf = "";
+        contOverlapDone = true;
+      }
+      if (thisKind !== "tool-repair" && extractor) extractor.endContinuationRound();
+      beginRound(thisKind, attempt === 0 ? "" : roundNote);
+
+      let roundSawStop = false;
+      let roundIncomplete = false;
+      let streamPack = attempt === 0 ? preStreamer : null;
+      if (!streamPack) {
+        try {
+          streamPack = await startRoundStream(attemptDialogue, false);
+        } catch (err) {
+          if (err?.status && !res.writableEnded) {
+            // 后续轮失败但响应头已发送：无法改 HTTP 状态码，交由外层 catch 写流内 error 帧
+            throw err;
+          }
+          throw err;
         }
-        if (fr.outContent) feedOut(fr.outContent);
-        if (!hadCitations && citations.length && !citationsSent) {
-          citationsSent = true;
-          res.write(`data: ${JSON.stringify(baseChunk({}, { x_citations: citations }))}\n\n`);
+      }
+      const wrapped = wrapPrefetchedIterator(streamPack.it, streamPack.first);
+      try {
+        for await (const ev of wrapped) {
+          if (abort.signal.aborted || res.destroyed) break;
+          armIdle();
+          if (ev?._gw?.incomplete) { roundIncomplete = true; continue; }
+          const hadCitations = citations.length > 0;
+          collect(ev, { textInto: false });
+          const fr = ev.data?.flowResult || {};
+          if (fr.reasoningContent) {
+            reasoning += fr.reasoningContent;
+            safeWrite(res, `data: ${JSON.stringify(baseChunk({ reasoning_content: fr.reasoningContent }))}\n\n`);
+          }
+          if (fr.outContent) feedOut(fr.outContent);
+          if (!hadCitations && citations.length && !citationsSent) {
+            citationsSent = true;
+            safeWrite(res, `data: ${JSON.stringify(baseChunk({}, { x_citations: citations }))}\n\n`);
+          }
+          if (fr.finishReason === "stop") { roundSawStop = true; break; }
         }
-        if (fr.finishReason === "stop") break;
+      } finally {
+        try { await wrapped.return?.(); } catch { /* 已关闭 */ }
       }
       endRound();
-      for (const se of splitter.flush()) applySplit(se); // 冲出本轮残留（未闭合思考按 reasoning 处理）
-      splitter.reset(); // 下一轮是独立请求，不能沿用未闭合的 <thinking> 状态
-      // 工具调用块被上游截断（未闭合自停）：定向续写补全，输出仍喂进同一个提取器
-      //（块闭合后正常吐出 tool_call）；最多 2 轮，仍截断则走 flush 的空参数补发兜底
+      if (abort.signal.aborted || res.destroyed) break;
+
+      // 若处于工具截断待修复态，先保留 extractor 未闭合缓冲交给下一轮 feedContinuation
+      if (extractor && extractor.truncatedTail() && toolRepairCount < toolRepairMaxRetries) {
+        for (const se of splitter.flush()) {
+          if (se.type === "reasoning") applySplit(se);
+        }
+      } else {
+        flushContOverlap();
+        if (extractor) extractor.endContinuationRound();
+        for (const se of splitter.flush()) applySplit(se);
+      }
+      splitter.reset();
+
       const truncTail = extractor ? extractor.truncatedTail() : null;
-      if (truncTail && attempt < 2) {
-        log(`[chat] 工具调用被截断（块尾「${truncTail.slice(-40)}」），自动续写补全`);
+      if (truncTail && toolRepairCount < toolRepairMaxRetries && !roundIncomplete) {
+        toolRepairCount++;
+        log(`[chat] 工具调用被截断（块尾「${truncTail.slice(-40)}」），第 ${toolRepairCount} 次自动续写补全`);
         attemptDialogue = dialogue + toolContinuationDirective(truncTail);
         roundNote = shortNote(toolContinuationDirective(truncTail));
         roundKind = "tool-repair";
         continue;
       }
+
+      // 若该轮未收到 stop（上游异常断流且续传恢复失败）：禁止触发正文启发式续写掩盖断流，如实以 length 收尾
+      if (roundIncomplete || !roundSawStop) {
+        completedStop = false;
+        break;
+      }
+      completedStop = true;
+
       const produced = content.length > contentAtStart || toolCallCount > callsAtStart;
-      // 句中截断：在同一个 SSE 流里向上游追加一轮"从中断处继续"，客户端看到连续回复
-      if (produced && attempt < 2 && toolCallCount === callsAtStart && looksTruncatedStop(content, reasoning)) {
-        log(`[chat] 疑似句中截断（思考 ${reasoning.length} 字 / 正文 ${content.trim().length} 字、无句读结尾），自动续写`);
+      if (produced && attempt < 2 && toolCallCount === callsAtStart && looksTruncatedStop(content, reasoning, { hasTools: tools.length > 0, forbidHeuristic: forbidProseHeuristic })) {
+        log(`[chat] 疑似句中截断（思考 ${reasoning.length} 字 / 正文 ${content.trim().length} 字），自动续写`);
         attemptDialogue = dialogue + continuationDirective(content);
         roundNote = shortNote(continuationDirective(content));
         roundKind = "prose-continuation";
@@ -1910,36 +1269,40 @@ async function handleChat(req, res, body, deps) {
       roundKind = "nudge";
       log("[chat] 空回复（只有思考），自动续写一次");
     }
-    if (extractor) emitTextEvents(extractor.flush()); // 流结束：冲出残余文本/未闭合的 tool_call
-    // 结束块（携带会话元数据）
-    res.write(`data: ${JSON.stringify({
-      ...baseChunk({}),
-      choices: [{ index: 0, delta: {}, finish_reason: sawToolCall ? "tool_calls" : "stop" }],
-      x_139: { session_id: sidOut, model_used: modelUsed, statement, citations, usage_source: usageSource, cache_estimate_tokens: cacheTokens, cache_prefix_tokens: cachePrefixTokens },
-    })}\n\n`);
-    // usage chunk：无条件发送（OpenBitFun 等客户端不带 stream_options.include_usage，
-    // 但其 token 用量/TPS 显示依赖流内 usage 块；choices:[] 的 usage 帧是 OpenAI 官方 include_usage 语义，多余无害）
-    res.write(`data: ${JSON.stringify({
-      id, object: "chat.completion.chunk", created, model: modelObj.id,
-      choices: [],
-      usage: usageBlock(),
-    })}\n\n`);
-    res.write("data: [DONE]\n\n");
-    res.end();
+
+    if (extractor) emitTextEvents(extractor.finishStreaming());
     clearTimers();
+    if (!res.destroyed && !res.writableEnded) {
+      const finalFinish = sawToolCall ? "tool_calls" : (completedStop ? "stop" : "length");
+      lastFinish = finalFinish;
+      safeWrite(res, `data: ${JSON.stringify({
+        ...baseChunk({}),
+        choices: [{ index: 0, delta: {}, finish_reason: finalFinish }],
+        x_139: { session_id: sidOut, model_used: modelUsed, statement, citations, usage_source: usageSource, cache_estimate_tokens: cacheTokens, cache_prefix_tokens: cachePrefixTokens },
+      })}\n\n`);
+      if (includeUsage) {
+        safeWrite(res, `data: ${JSON.stringify({
+          id, object: "chat.completion.chunk", created, model: effectiveModelObj.id,
+          choices: [],
+          usage: usageBlock(),
+        })}\n\n`);
+      }
+      safeWrite(res, "data: [DONE]\n\n");
+      safeEnd(res);
+    }
   } catch (e) {
     clearTimers();
-    if (res.writableEnded) return;
+    if (res.writableEnded || res.destroyed) return;
     const status = e.status || 502;
     const message = abortReason || e.message;
     // 客户端主动取消（关页面/点停止）不是故障：单独标记，别把统计里的"失败"搞脏
-    const cancelled = !abortReason && /abort/i.test(String(e?.name || "") + String(e?.message || ""));
+    const cancelled = !abortReason && (abort.signal.aborted || /abort/i.test(String(e?.name || "") + String(e?.message || "")));
     if (stream && res.headersSent) {
-      res.write(`data: ${JSON.stringify({ error: { message, type: "upstream_error", code: status } })}\n\n`);
-      res.write("data: [DONE]\n\n");
-      res.end();
+      safeWrite(res, `data: ${JSON.stringify({ error: { message, type: "upstream_error", code: status } })}\n\n`);
+      safeWrite(res, "data: [DONE]\n\n");
+      safeEnd(res);
     } else {
-      oaiError(res, status, message, status >= 500 ? "upstream_error" : "invalid_request_error");
+      oaiError(res, status, message, status === 401 ? "authentication_error" : (status >= 500 ? "upstream_error" : "invalid_request_error"));
     }
     recordUsage({
       model: modelObj.id, modelName: modelObj.name, think: !!think, search: !!webSearch,
@@ -1962,6 +1325,8 @@ async function handleChat(req, res, body, deps) {
       writeSessionLog(sess);
     }
     return;
+  } finally {
+    clearTimers();
   }
 
   finalize();
@@ -1988,7 +1353,13 @@ async function handleChat(req, res, body, deps) {
 
 /* ---------------- HTTP 服务（由 start() 创建并监听） ---------------- */
 
-  const deps = { config, tokens, upstream, log };
+  configureToolParser({ captureDir: path.join(DATA_SUBDIR, "failed-toolcalls") });
+  const deps = {
+    config, tokens, upstream, log,
+    captureDir: path.join(DATA_SUBDIR, "failed-toolcalls"),
+    pingIntervalMs: opts.pingIntervalMs != null ? Number(opts.pingIntervalMs) : (config.pingIntervalMs != null ? Number(config.pingIntervalMs) : 15000),
+    multimodal: null,
+  };
   const PANEL_FILE = path.join(GATEWAY_DIR, "web", "panel.html");
   const adminApi = createAdminApi({
     tokens, upstream,
@@ -2069,14 +1440,16 @@ async function handleChat(req, res, body, deps) {
       oaiError(res, 404, `未知路径: ${path}`, "invalid_request_error");
     } catch (e) {
       if (!res.headersSent) oaiError(res, e.status || 500, e.message, "internal_error");
-      else res.end();
+      else safeEnd(res);
     }
   });
 
+  deps.multimodal = uploader;
   return {
     server,
     tokens,
     upstream,
+    multimodal: uploader,
     config,
     adminToken,
     getCredentials,
@@ -2100,7 +1473,10 @@ async function handleChat(req, res, body, deps) {
       });
     },
     stop() {
-      return new Promise((resolve) => server.close(() => resolve()));
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        try { server.closeAllConnections?.(); } catch { /* ignore */ }
+      });
     },
   };
 }
