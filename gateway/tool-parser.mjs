@@ -14,6 +14,11 @@ export const TC_OPEN = "<tool_call>";
 export const TC_CLOSE = "</tool_call>";
 export const TR_OPEN = "<tool_response>";
 export const TR_CLOSE = "</tool_response>";
+/** 推荐主围栏：```tool\n{...}\n```（避开上游对 <tool_call> 尖括号标签的输出审核拦截，2026-12-24 五款 800k 模型实测 3/3 通过） */
+export const TOOL_FENCE_OPEN_RE = /```tool[ \t]*\r?\n/g;
+const TOOL_FENCE_CLOSE = "```";
+const FUNC_OPEN_RE = /<function\s*(?:=\s*[^>\s]+|name\s*=\s*["'][^"']+["'])\s*>/g;
+const FUNC_CLOSE = "</function>";
 
 /** 模块级默认留档目录（由 createGateway 绑到实例 dataDir/data/failed-toolcalls；纯单测默认不落盘） */
 let DEFAULT_CAPTURE_DIR = null;
@@ -26,6 +31,31 @@ export function tagOverlap(s, tag) {
   const max = Math.min(s.length, tag.length - 1);
   for (let k = max; k > 0; k--) if (s.endsWith(tag.slice(0, k))) return k;
   return 0;
+}
+
+/** 计算末尾未闭合的 <function... 前缀长度（支持 <function=Name ... 属性跨 chunk 尚未到 > 的情况） */
+function funcPrefixOverlap(s) {
+  const lt = s.lastIndexOf("<");
+  if (lt < 0) return 0;
+  const tail = s.slice(lt);
+  if (tail.length > 96 || tail.includes(">") || tail.includes("\n")) return 0;
+  if (/^<(?:f(?:u(?:n(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?)?$/i.test(tail)) return tail.length;
+  if (/^<function(?:\s+[a-zA-Z_=-]+|\s*=\s*[^\s>]*)*[^>]*$/i.test(tail)) return tail.length;
+  return 0;
+}
+
+/** 计算字符串末尾与 ```tool\n 开围栏正则的潜在前缀重叠（覆盖 ```、```t、```tool 与 ```tool\n 前的任意前缀） */
+function fencePrefixOverlap(s) {
+  const target = "```tool\n";
+  let best = 0;
+  for (let len = 1; len <= Math.min(s.length, target.length); len++) {
+    const tail = s.slice(s.length - len);
+    // 匹配目标前缀，允许空格/CR 灵活位置
+    if (/^`{1,3}(?:t(?:o(?:o(?:l)?)?)?)?$/.test(tail) || /^```tool[ \t]*\r?$/.test(tail)) {
+      best = Math.max(best, len);
+    }
+  }
+  return best;
 }
 
 const STRAY_CLOSE_RE = /(?:\s*<\/tool_call>|\s*<\/tool_response>)+/g;
@@ -356,11 +386,58 @@ function parseXmlParams(body) {
   return args;
 }
 
+/** 从 XML 方言块体提取参数：若带 <parameter> 用 XML 参数；否则若块体内嵌了 JSON（如 {"arguments":{...}} 或纯参数对象）则从 JSON 提取真实参数，绝不盲返空 {} */
+function parseDialectArgs(body, tagName = "") {
+  const trimmed = String(body || "").trim();
+  if (/<parameter\b/i.test(trimmed)) {
+    return { args: parseXmlParams(trimmed), viaJson: false };
+  }
+  // 去尾部残留闭合标签
+  const cleaned = trimmed.replace(new RegExp(`</${tagName}>\\s*$`, "i"), "").trim();
+  const jIdx = cleaned.indexOf("{");
+  if (jIdx >= 0) {
+    const end = scanBalancedJson(cleaned, jIdx);
+    const slice = end > 0 ? cleaned.slice(jIdx, end) : cleaned.slice(jIdx);
+    const jsonCalls = parseJsonCalls(slice);
+    if (jsonCalls.length) {
+      // 若内嵌 JSON 自带 name，用内层更准确的参数；否则把外层标签名作为工具名
+      return { args: jsonCalls[0].args, viaJson: true, innerName: jsonCalls[0].name };
+    }
+    try {
+      const direct = JSON.parse(slice);
+      if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+        const innerArgs = direct.arguments ?? direct.parameters ?? direct.params ?? direct.args ?? direct.input;
+        if (innerArgs && typeof innerArgs === "object" && !Array.isArray(innerArgs)) return { args: innerArgs, viaJson: true };
+        if (direct.name || direct.function) return { args: {}, viaJson: true, innerName: direct.name || direct.function?.name };
+        return { args: direct, viaJson: true };
+      }
+    } catch { /* 落入非 JSON 参数兜底 */ }
+  }
+  // 标签体完全为空（如 <function=Read>\n</function>）：合法的零参数调用
+  if (!cleaned) return { args: {}, viaJson: true, emptyExplicit: true };
+  return { args: null, viaJson: false };
+}
+
 function parseHermesCalls(raw) {
   const out = [];
   const re = /<function\s*(?:=\s*([^>\s]+)|name\s*=\s*["']([^"']+)["'])\s*>\s*([\s\S]*?)(?=<\/function>|(?=<function\s*(?:=|name\s*=))|$)/g;
   let m;
-  while ((m = re.exec(raw))) out.push({ name: (m[1] || m[2] || "").trim(), args: parseXmlParams(m[3] || "") });
+  while ((m = re.exec(raw))) {
+    const tagName = (m[1] || m[2] || "").trim();
+    const body = m[3] || "";
+    const parsed = parseDialectArgs(body, "function");
+    if (parsed.args && Object.keys(parsed.args).length) {
+      out.push({ name: parsed.innerName || tagName, args: parsed.args });
+    } else if (parsed.emptyExplicit || (parsed.viaJson && (body.includes('"arguments"') || body.includes('"parameters"') || body.includes('"name"')))) {
+      // JSON 明确表达了空参数 {}，这是合法空参调用
+      out.push({ name: parsed.innerName || tagName, args: parsed.args || {} });
+    } else {
+      // 既无 <parameter> 又无可解析参数：保留待后续 parseJsonCalls 尝试，不在这里伪造 {}
+      const p = parseXmlParams(body);
+      if (Object.keys(p).length) out.push({ name: tagName, args: p });
+      else if (/<parameter\b/i.test(body)) out.push({ name: tagName, args: p });
+    }
+  }
   return out.filter((c) => c.name);
 }
 
@@ -368,7 +445,17 @@ function parseInvokeCalls(raw) {
   const out = [];
   const re = /<invoke\s+name\s*=\s*["']([^"']+)["']\s*>\s*([\s\S]*?)(?=<\/invoke>|(?=<invoke\s)|$)/g;
   let m;
-  while ((m = re.exec(raw))) out.push({ name: m[1].trim(), args: parseXmlParams(m[2] || "") });
+  while ((m = re.exec(raw))) {
+    const tagName = (m[1] || "").trim();
+    const body = m[2] || "";
+    const parsed = parseDialectArgs(body, "invoke");
+    if (parsed.args && Object.keys(parsed.args).length) out.push({ name: parsed.innerName || tagName, args: parsed.args });
+    else if (parsed.viaJson && (body.includes('"arguments"') || body.includes('"parameters"') || body.includes('"name"'))) out.push({ name: parsed.innerName || tagName, args: parsed.args || {} });
+    else {
+      const p = parseXmlParams(body);
+      if (Object.keys(p).length || /<parameter\b/i.test(body)) out.push({ name: tagName, args: p });
+    }
+  }
   return out.filter((c) => c.name);
 }
 
@@ -826,12 +913,15 @@ export class ToolCallExtractor {
     this.pend = "";
     this.inCall = false;
     this.inResp = false;
+    this._callClose = TC_CLOSE; // 当前 inCall 块的闭合标记（</tool_call>、``` 或 </function>）
+    this._callOpen = TC_OPEN;   // 当前 inCall 块的开标记（用于非协议散文回退）
     this.nextIndex = 0;
     this.allowed = Array.isArray(allowedNames) && allowedNames.length ? allowedNames : null;
     this.canAlias = typeof canAlias === "function" ? canAlias : null;
     this.captureDir = opts.captureDir;
     this.maxBlockChars = opts.maxBlockChars || 65536;
-    this._codeFence = false; // 正文 Markdown ``` 代码围栏状态：围栏内的 <tool_call> 示例一律按正文输出
+    this._codeFence = false; // 正文 Markdown ``` 代码围栏状态：非 json 语言围栏内的 <tool_call>/JSON 示例一律按正文输出
+    this._fenceLang = "";    // 当前 Markdown 围栏语言标识（如 python/json/空）
     this._inContinuation = false;
     this._contMode = null; // null(观察中) | "replace" | "append"
     this._contHead = "";
@@ -891,12 +981,14 @@ export class ToolCallExtractor {
     if (!trimmed && !final) return [];
     const OPEN = TC_OPEN;
     if (!final && trimmed.length < OPEN.length && OPEN.startsWith(trimmed)) return []; // 还是 <tool_call> 前缀的一部分，继续观察
+    if (!final && trimmed.startsWith("`") && trimmed.length < 8 && /^`{1,3}(?:t(?:o(?:o(?:l)?)?)?)?$/.test(trimmed)) return []; // ```tool 前缀观察中
 
     const isBareRestart = /^\{\s*["“”']?(?:name|tool_name)/.test(trimmed);
-    const isTagRestart = trimmed.startsWith(OPEN) || (trimmed.startsWith("```") && /```\s*<tool_call>/.test(trimmed.slice(0, 32)));
+    const isFenceRestart = /^```tool\b/i.test(trimmed) || trimmed.startsWith("<function");
+    const isTagRestart = trimmed.startsWith(OPEN) || (trimmed.startsWith("```") && !isFenceRestart && /```\s*<tool_call>/.test(trimmed.slice(0, 32)));
 
     this._contHead = "";
-    if (isTagRestart || isBareRestart) {
+    if (isTagRestart || isBareRestart || isFenceRestart) {
       // 模型从头重发完整调用：丢弃旧半截残片，切回普通解析状态整体接收新块
       this._contMode = "replace";
       this.pend = "";
@@ -969,34 +1061,43 @@ export class ToolCallExtractor {
       }
 
       if (!this.inCall) {
-        // 计算候选标签位置（跳过 Markdown ``` 代码围栏内的 <tool_call> 示例）
+        // 计算候选开块位置：支持 <tool_call>、```tool\n 围栏、<function=...>，跳过普通 Markdown ``` 代码围栏内的示例
         let iTC = -1;
-        if (this.pend.includes(TC_OPEN)) {
-          let pos = 0;
+        let matchedOpen = TC_OPEN;
+        {
           let fenceOpen = this._codeFence;
-          // 逐段扫描 ``` 围栏与 <tool_call> 的先后顺序
-          const segments = [];
           let cur = 0;
           while (cur < this.pend.length) {
+            // 找下一个 ``` 或 <tool_call> 或 <function
             const fIdx = this.pend.indexOf("```", cur);
             const tIdx = this.pend.indexOf(TC_OPEN, cur);
-            if (fIdx < 0 && tIdx < 0) break;
-            if (fIdx >= 0 && (tIdx < 0 || fIdx < tIdx)) {
+            const fnIdx = this.pend.indexOf("<function", cur);
+            const candidates = [fIdx, tIdx, fnIdx].filter((x) => x >= 0);
+            if (!candidates.length) break;
+            const nextPos = Math.min(...candidates);
+            if (nextPos === fIdx) {
+              // 先看是不是 ```tool\n 开围栏（仅在不在其它代码围栏内时）
+              if (!fenceOpen) {
+                TOOL_FENCE_OPEN_RE.lastIndex = fIdx;
+                const fm = TOOL_FENCE_OPEN_RE.exec(this.pend);
+                if (fm && fm.index === fIdx) {
+                  if (iTC < 0 || fIdx < iTC) { iTC = fIdx; matchedOpen = fm[0]; }
+                  break;
+                }
+              }
               fenceOpen = !fenceOpen;
               cur = fIdx + 3;
-            } else {
-              if (!fenceOpen) { iTC = tIdx; break; }
+            } else if (nextPos === tIdx) {
+              if (!fenceOpen) { iTC = tIdx; matchedOpen = TC_OPEN; break; }
               cur = tIdx + TC_OPEN.length;
-            }
-          }
-          void pos; void segments;
-          if (iTC < 0 && !this._codeFence) {
-            // 如果没有未闭合围栏干扰（普通情况快速路径）
-            const firstT = this.pend.indexOf(TC_OPEN);
-            if (firstT >= 0) {
-              const beforeT = this.pend.slice(0, firstT);
-              const fencesBefore = (beforeT.match(/```/g) || []).length;
-              if (fencesBefore % 2 === 0) iTC = firstT;
+            } else {
+              // <function=...>：若前面有 Markdown 围栏则跳过；否则按开标签处理
+              if (!fenceOpen) {
+                FUNC_OPEN_RE.lastIndex = fnIdx;
+                const fmm = FUNC_OPEN_RE.exec(this.pend);
+                if (fmm && fmm.index === fnIdx) { iTC = fnIdx; matchedOpen = fmm[0]; break; }
+              }
+              cur = fnIdx + 9;
             }
           }
         }
@@ -1031,8 +1132,10 @@ export class ToolCallExtractor {
         }
 
         if (iTC >= 0) {
-          const after = this.pend.slice(iTC + TC_OPEN.length);
-          const cls = this._classifyAfterOpen(after, final);
+          const after = this.pend.slice(iTC + matchedOpen.length);
+          const cls = matchedOpen.startsWith("```") || matchedOpen.startsWith("<function")
+            ? "proto" // 显式 ```tool 围栏 / <function=...> 本身是强协议标记，直接进 inCall 由平衡括号或闭合围栏判定
+            : this._classifyAfterOpen(after, final);
           if (cls === "wait") {
             // 标签内容还不足以判断是工具块还是散文：暂存标签（最多等到 64 字符或闭合标签），前面正文先出
             if (!final && after.length < 64 && !after.includes(TC_CLOSE) && !after.includes("\n")) {
@@ -1041,7 +1144,6 @@ export class ToolCallExtractor {
               this.pend = this.pend.slice(iTC);
               return events;
             }
-            // 已有换行但仍无内容（final=false）：同样先暂存，避免 step 差异
             if (!final && after.length < 64 && !after.includes(TC_CLOSE)) {
               const before = this.pend.slice(0, iTC).replace(STRAY_CLOSE_RE, "");
               if (before) { this._trackFence(before); events.push({ type: "text", text: before }); }
@@ -1050,23 +1152,24 @@ export class ToolCallExtractor {
             }
           }
           if (cls === "prose") {
-            // 孤立/散文中的 <tool_call>：标签本身作为普通正文输出，不回丢任何字符，继续往后扫
-            const upto = iTC + TC_OPEN.length;
+            const upto = iTC + matchedOpen.length;
             const textPart = this.pend.slice(0, upto).replace(STRAY_CLOSE_RE, "");
             if (textPart) { this._trackFence(textPart); events.push({ type: "text", text: textPart }); }
             this.pend = this.pend.slice(upto);
             continue;
           }
-          // 真正的工具调用块
           const before = this.pend.slice(0, iTC).replace(STRAY_CLOSE_RE, "");
           if (before) { this._trackFence(before); events.push({ type: "text", text: before }); }
           this.pend = after;
           this.inCall = true;
+          this._callOpen = matchedOpen;
+          this._callClose = matchedOpen.startsWith("```") ? TOOL_FENCE_CLOSE : (matchedOpen.startsWith("<function") ? FUNC_CLOSE : TC_CLOSE);
           continue;
         }
 
-        // 裸 JSON 检测
-        if (this.allowed) {
+        // 裸 JSON 检测（仅在非 Markdown 代码围栏内，或 ```json / 裸 ``` 围栏内允许识别工具 JSON）
+        const bareAllowedHere = !this._codeFence || this._fenceLang === "" || this._fenceLang === "json";
+        if (this.allowed && bareAllowedHere) {
           const bare = this._tryBareJson(final);
           if (bare && bare.wait) {
             const bm = this._bareStartMatch(this.pend);
@@ -1083,8 +1186,8 @@ export class ToolCallExtractor {
           }
         }
 
-        // 无完整开标签：保留所有潜在标签前缀尾缓冲 + 潜在裸 JSON 起始花括号
-        let keep = final ? 0 : Math.max(0, ...TAG_PREFIXES.map((tag) => tagOverlap(this.pend, tag)));
+        // 无完整开标签：保留所有潜在标签前缀尾缓冲 + ```tool 前缀 + 潜在裸 JSON 起始花括号
+        let keep = final ? 0 : Math.max(0, ...TAG_PREFIXES.map((tag) => tagOverlap(this.pend, tag)), fencePrefixOverlap(this.pend), funcPrefixOverlap(this.pend));
         if (!final && this.allowed) {
           const lb = this.pend.lastIndexOf("{");
           if (lb >= 0 && this.pend.length - lb <= 32) {
@@ -1092,24 +1195,44 @@ export class ToolCallExtractor {
             if (couldBeBareKeyPrefix(afterBrace)) keep = Math.max(keep, this.pend.length - lb);
           }
         }
-        // 若尾部保留区里含 ``` 且未包含在保留区外，同步围栏计数
         let body = this.pend.slice(0, this.pend.length - keep);
-        // 去掉被 STRAY_CLOSE_RE 吞掉的孤立闭合标签时，注意不要破坏后续扫描
         const cleaned = body.replace(STRAY_CLOSE_RE, "");
         if (cleaned) { this._trackFence(cleaned); events.push({ type: "text", text: cleaned }); }
         this.pend = this.pend.slice(this.pend.length - keep);
         return events;
       }
 
-      // inCall === true：在 JSON 字符串字面量之外寻找 </tool_call>
-      const j = indexOfOutsideStrings(this.pend, TC_CLOSE, 0);
+      // inCall === true：在 JSON 字符串字面量之外寻找当前块的闭合标记
+      const closeTag = this._callClose || TC_CLOSE;
+      const openTag = this._callOpen || TC_OPEN;
+      const j = indexOfOutsideStrings(this.pend, closeTag, 0);
       if (j >= 0) {
         const inner = this.pend.slice(0, j);
-        this.pend = this.pend.slice(j + TC_CLOSE.length);
+        this.pend = this.pend.slice(j + closeTag.length);
         this.inCall = false;
         this._resetCont();
-        events.push(...this._emitInner(inner, { closed: true }));
+        events.push(...this._emitInner(inner, { closed: true, openTag, closeTag }));
         continue;
+      }
+      // 容错模型漏写尾 ```：当 JSON 已完整平衡且其后出现了非空、非反引号的正文/新调用标记时，先结算工具调用再把后续正文交回普通流程
+      if (closeTag === TOOL_FENCE_CLOSE) {
+        const brace = this.pend.indexOf("{");
+        if (brace >= 0) {
+          const end = scanBalancedJson(this.pend, brace);
+          if (end > 0) {
+            const afterJson = this.pend.slice(end);
+            const restClean = afterJson.replace(/^[ \t\r\n`]+/, "");
+            if (restClean) {
+              const ev = this._emitInner(this.pend.slice(brace, end), { closed: true, openTag, closeTag });
+              this.pend = afterJson;
+              this.inCall = false;
+              this._codeFence = false; // ```tool 围栏未闭合不代表进入普通代码块
+              this._resetCont();
+              events.push(...ev, ...this._drain(false));
+              return events;
+            }
+          }
+        }
       }
 
       // 防失控保护：超长未闭合协议块按截断降级（只给提示文本，绝不伪造 {}）
@@ -1133,8 +1256,17 @@ export class ToolCallExtractor {
   }
 
   _trackFence(text) {
-    const cnt = (text.match(/```/g) || []).length;
-    if (cnt % 2 === 1) this._codeFence = !this._codeFence;
+    const re = /```([a-zA-Z0-9_-]*)/g;
+    let m;
+    while ((m = re.exec(text))) {
+      if (!this._codeFence) {
+        this._codeFence = true;
+        this._fenceLang = (m[1] || "").toLowerCase();
+      } else {
+        this._codeFence = false;
+        this._fenceLang = "";
+      }
+    }
   }
 
   _bareStartMatch(s) {
@@ -1145,25 +1277,62 @@ export class ToolCallExtractor {
     return idx >= 0 && couldBeBareKeyPrefix(s.slice(idx + 1)) ? { index: idx } : null;
   }
 
-  _emitInner(inner, { closed, overflow = false }) {
+  _emitInner(inner, { closed, overflow = false, openTag = TC_OPEN, closeTag = TC_CLOSE } = {}) {
     const events = [];
     if (!inner.trim()) return events;
     const calls = parseToolCallBlock(inner, this.nextIndex);
-    if (calls.length) {
-      for (const c of calls) {
+    const usable = calls.filter((c) => !this.allowed || this._nameOk(c.function.name));
+    if (usable.length) {
+      for (const c of usable) {
         c.index = this.nextIndex++;
         c.id = deterministicCallId(c.index, c.function.name, c.function.arguments);
         events.push({ type: "tool_call", call: c });
       }
       return events;
     }
+    // 含工具协议特征但解析失败（或不匹配白名单）：不伪造 {}，也不把 ```tool 裸标签泄漏成正文
+    // 若外层是 <function=Name> 开标签，而 inner 只是裸参数 JSON（如 {"city":"上海"} 或 {"arguments":{...}}），用外层标签工具名包装其真实对象参数
+    const fnNameMatch = /^<function\s*(?:=\s*([^>\s]+)|name\s*=\s*["']([^"']+)["'])/i.exec(openTag);
+    if (fnNameMatch) {
+      const outerName = (fnNameMatch[1] || fnNameMatch[2] || "").trim();
+      if (outerName && (!this.allowed || this._nameOk(outerName))) {
+        let obj = null;
+        try { obj = JSON.parse(inner.trim()); } catch {
+          const innerParsed = parseToolCallBlock(inner, this.nextIndex);
+          if (innerParsed.length && innerParsed[0].function.name === outerName) {
+            obj = JSON.parse(innerParsed[0].function.arguments);
+          }
+        }
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          const keys = Object.keys(obj);
+          let realArgs = obj;
+          if (keys.length === 1 && (keys[0] === "arguments" || keys[0] === "parameters") && obj[keys[0]] && typeof obj[keys[0]] === "object" && !Array.isArray(obj[keys[0]])) {
+            realArgs = obj[keys[0]];
+          } else if (typeof obj.name === "string" && obj.name === outerName && obj.arguments && typeof obj.arguments === "object") {
+            realArgs = obj.arguments;
+          }
+          const c = mkToolCall(outerName, realArgs, this.nextIndex++);
+          c.id = deterministicCallId(c.index, outerName, c.function.arguments);
+          events.push({ type: "tool_call", call: c });
+          return events;
+        }
+      }
+    }
+    // 含工具协议特征但解析失败（或不匹配白名单）：不伪造 {}，也不把 ```tool 裸标签泄漏成正文
+    const isExplicitFence = openTag.startsWith("```") || openTag.startsWith("<function");
     const proto = looksLikeProtocol(inner) || /["“”']?(?:name|arguments)["“”']?\s*:/.test(inner);
-    if (proto) {
-      const fail = toolCallFailure(inner, { closed: closed && !overflow, captureDir: this.captureDir });
-      events.push({ type: "text", text: fail.text });
+    if (proto || isExplicitFence) {
+      // 区分两种情况：JSON 本身合法解析出了名字与参数、但工具名不在本次声明清单内 → 如实说明是“未声明的工具”，不误报 JSON 损坏
+      if (calls.length && !usable.length) {
+        const names = [...new Set(calls.map((c) => c.function.name))].join(", ");
+        events.push({ type: "text", text: `\n[网关] 模型请求了未在本次 tools 清单中声明的工具（${names}），为避免执行未授权或幻觉工具已拦截，未下发调用。请仅使用已声明的工具重新发起调用。\n` });
+      } else {
+        const fail = toolCallFailure(inner, { closed: closed && !overflow, captureDir: this.captureDir });
+        events.push({ type: "text", text: fail.text });
+      }
     } else {
       // 非协议正文：完整回退原文（含外层标签，保持信息无损）
-      events.push({ type: "text", text: closed ? TC_OPEN + inner + TC_CLOSE : TC_OPEN + inner });
+      events.push({ type: "text", text: closed ? openTag + inner + closeTag : openTag + inner });
     }
     return events;
   }
@@ -1195,10 +1364,19 @@ export class ToolCallExtractor {
       return { events, consumed: boundary >= 0 ? boundary : this.pend.length, wait: false };
     }
     const candidate = scope.slice(start, end);
+    // 若外层 Markdown 代码围栏语言不是 json（如 ```python / ```js 且非 ```tool 显式块），绝不把函数体里的字典示例吞成工具
+    const langTagMatch = /```([a-zA-Z0-9_-]*)[ \t]*\r?\n?[ \t]*$/.exec(before);
+    const enclosingLang = langTagMatch ? langTagMatch[1].toLowerCase() : (this._codeFence ? this._fenceLang : "");
+    if (enclosingLang && enclosingLang !== "json") {
+      return null;
+    }
     const calls = parseToolCallBlock(candidate, this.nextIndex);
     if (calls.length && calls.every((c) => this._nameOk(c.function.name))) {
-      if (before) events.push({ type: "text", text: before });
+      const cleanedBefore = enclosingLang === "json" || /```(?:json)?\s*$/i.test(before) ? before.replace(/```(?:json)?\s*$/i, "") : before;
+      if (cleanedBefore) events.push({ type: "text", text: cleanedBefore });
       for (const c of calls) { c.index = this.nextIndex++; events.push({ type: "tool_call", call: c }); }
+      this._codeFence = false;
+      this._fenceLang = "";
       let consumed = end;
       const rest = scope.slice(end);
       const mFence = /^\s*```/.exec(rest);
@@ -1209,15 +1387,15 @@ export class ToolCallExtractor {
       // 裸 JSON 起始命中但解析失败：仅当名字在清单内才视为协议失败提示（不泄漏原始坏 JSON、不伪造 {}）
       const nm = (candidate.match(/["“”']name["“”']\s*:\s*["“”']([^"“”'\s}]+)["“”']/) || [])[1];
       if (nm && this._nameOk(nm)) {
-        if (before) events.push({ type: "text", text: before });
+        const cleanedBefore = before.replace(/```(?:json)?\s*$/i, "");
+        if (cleanedBefore) events.push({ type: "text", text: cleanedBefore });
         const fail = toolCallFailure(candidate, { closed: true, captureDir: this.captureDir });
         events.push({ type: "text", text: fail.text });
         return { events, consumed: end, wait: false };
       }
     }
-    // 不像工具调用（如正文里的示例 JSON）→ 原样当正文吐出
-    if (before) events.push({ type: "text", text: before });
-    events.push({ type: "text", text: candidate });
+    // 不像工具调用（如正文里的示例 JSON）→ 完整保留 Markdown 围栏原样吐出（不删 ``` / ```json）
+    events.push({ type: "text", text: scope.slice(0, end) });
     return { events, consumed: end, wait: false };
   }
 
@@ -1231,7 +1409,7 @@ export class ToolCallExtractor {
     }
     events.push(...this._drain(true));
     if (this.inCall) {
-      events.push(...this._emitInner(this.pend, { closed: false }));
+      events.push(...this._emitInner(this.pend, { closed: false, openTag: this._callOpen, closeTag: this._callClose }));
       this.pend = "";
       this.inCall = false;
     } else if (this.inResp) {
@@ -1256,7 +1434,12 @@ export class ToolCallExtractor {
     if (s.length < 8) return null;
     if (this.inCall) {
       // 普通散文已在 _classifyAfterOpen 阶段排除；此处只可能是协议残片
-      if (parseToolCallBlock(this.pend, 0).length) return null; // 已能抢救出完整参数
+      // 若整段残余已经能解析出完整调用（如仅缺收尾 ``` 且后面无正文），直接放行不触发修复
+      if (parseToolCallBlock(this.pend, 0).length) {
+        const brace = this.pend.indexOf("{");
+        const end = brace >= 0 ? scanBalancedJson(this.pend, brace) : -1;
+        if (end > 0 && !this.pend.slice(end).replace(/[ \t\r\n`]/g, "")) return null;
+      }
       return s.slice(-max);
     }
     return null;

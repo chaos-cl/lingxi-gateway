@@ -12,7 +12,8 @@
 import crypto from "node:crypto";
 import net from "node:net";
 import dns from "node:dns/promises";
-import { UpstreamError } from "./upstream.mjs";
+import { UpstreamError, normalizeMintFailure } from "./upstream.mjs";
+import { isTransientNetworkError } from "./token.mjs";
 
 export const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_IMAGE_TIMEOUT_MS = 15000;
@@ -420,16 +421,36 @@ export class CloudImageUploader {
     };
   }
 
+  async _mcloudFetchJson(url, init) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await this.fetchImpl(url, init);
+        const j = await res.json().catch(() => null);
+        // 云盘 5xx / 429 暂态失败：若还有重试机会则短退避重试
+        if ((res.status >= 500 || res.status === 429) && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+          continue;
+        }
+        return { status: res.status, j };
+      } catch (e) {
+        if (init?.signal?.aborted || e?.name === "AbortError") throw e;
+        lastErr = e;
+        if (!isTransientNetworkError(e) || attempt >= 2) break;
+        await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+      }
+    }
+    throw new UpstreamError(`云盘接口网络异常：${lastErr?.message || lastErr || "fetch failed"}`, { status: 502 });
+  }
+
   async _mcloudJson(path, payload, signal) {
-    const { basic } = await this.tokens.get(); // Token 获取失败（如 401 会话失效）直接向上抛，不包成上传 502
-    const res = await this.fetchImpl(this.mcloudBaseUrl + path, {
+    const { basic } = await this.tokens.get(); // Token 获取失败（如 401 会话失效或网络故障）直接向上抛，不包成上传 502/401
+    return this._mcloudFetchJson(this.mcloudBaseUrl + path, {
       method: "POST",
       headers: this._headers(basic),
       body: JSON.stringify(payload),
       signal,
     });
-    const j = await res.json().catch(() => null);
-    return { status: res.status, j };
   }
 
   async _ensureFolder(signal) {
@@ -482,22 +503,44 @@ export class CloudImageUploader {
       if (!meta.uploadId || !part?.uploadUrl) {
         throw new UpstreamError("图片上传失败（create 未返回 uploadId/uploadUrl）", { status: 502 });
       }
-      const put = await this.fetchImpl(part.uploadUrl, {
-        method: "PUT",
-        body: buffer,
-        headers: { "Content-Type": mime || "application/octet-stream" },
-        signal,
-      });
+      // 对象存储 PUT 同样带网络瞬断重试；PUT 的 403 是预签名 URL 过期/签名拒绝（非账号会话失效），触发重新 create 而非硬报 401
+      let put = null;
+      let lastPutErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          put = await this.fetchImpl(part.uploadUrl, {
+            method: "PUT",
+            body: buffer,
+            headers: { "Content-Type": mime || "application/octet-stream" },
+            signal,
+          });
+          if ((put.status >= 500 || put.status === 429) && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+            continue;
+          }
+          break;
+        } catch (e) {
+          if (signal?.aborted || e?.name === "AbortError") throw e;
+          lastPutErr = e;
+          if (!isTransientNetworkError(e) || attempt >= 2) break;
+          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        }
+      }
+      if (!put) {
+        throw new UpstreamError(`图片上传网络异常（对象存储 PUT 连接失败）：${lastPutErr?.message || "fetch failed"}`, { status: 502 });
+      }
       if (!put.ok) {
-        const err = new Error(`图片上传失败（对象存储 PUT ${put.status}）`);
-        err.auth = put.status === 401 || put.status === 403;
+        const err = new UpstreamError(`图片上传失败（对象存储 PUT HTTP ${put.status}）`, { status: put.status === 401 ? 401 : (put.status === 403 ? 502 : (put.status >= 500 ? 502 : put.status)) });
+        // 403 预签名过期可通过重新 create 获取新 URL 自愈，但不要把它标成会话鉴权失效 401
+        err.auth = false;
+        err.reupload = put.status === 403;
         throw err;
       }
-      const { j: complete } = await this._mcloudJson("/hcy/file/complete", {
+      const { j: complete, status: completeStatus } = await this._mcloudJson("/hcy/file/complete", {
         fileId: meta.fileId, uploadId: meta.uploadId, contentHash: hash, contentHashAlgorithm: "sha256",
       }, signal);
       if (!complete || complete.code !== "0000") {
-        throw new Error(`图片上传失败（complete）：${complete ? JSON.stringify(complete).slice(0, 150) : "网络错误"}`);
+        throw new UpstreamError(`图片上传失败（complete HTTP ${completeStatus}）：${complete ? JSON.stringify(complete).slice(0, 150) : "响应非 JSON"}`, { status: completeStatus === 401 ? 401 : 502 });
       }
     }
 
@@ -550,13 +593,14 @@ export class CloudImageUploader {
       } catch (e) {
         if (signal?.aborted || e?.name === "AbortError") throw e;
         lastErr = e;
-        const canHeal = (e.auth || e.missingFolder) && attempt < MAX_ATTEMPTS - 1;
+        const isNetworkFault = isTransientNetworkError(e) || e.status === 502 || e.status === 503 || e.status === 504;
+        const canHeal = (e.auth || e.missingFolder || e.reupload || isNetworkFault) && attempt < MAX_ATTEMPTS - 1;
         if (!canHeal) break;
 
-        // 1) 清目录缓存（两种故障都可能伴随目录引用失效）
+        // 1) 清目录缓存（鉴权/目录/重传自愈都可能伴随目录引用失效）
         this._folderId = null;
-        // 2) 目录不存在时同时清 sha→fileId 缓存（目录被删旧条目可能已失效）
-        if (e.missingFolder) this._fileCache.clear();
+        // 2) 目录不存在、重传或网络故障时同时清 sha→fileId 缓存（可能缓存了半成功条目）
+        if (e.missingFolder || e.reupload || isNetworkFault) this._fileCache.clear();
 
         if (e.auth) {
           this.log(`[mcloud] 云盘鉴权失效（401/Token 过期），执行自愈：invalidate 内存 token + 强制重铸（保留磁盘 token.json）并重试（第 ${attempt + 1} 次）`);
@@ -564,15 +608,24 @@ export class CloudImageUploader {
             this.tokens.invalidate(); // 只清内存缓存，绝不 unlink 磁盘 token.json
             await this.tokens.get(true); // 强制重铸并原子落盘
           } catch (re) {
-            throw new UpstreamError(`云盘鉴权失效且 Token 重铸失败：${re.message}`, { status: 401 });
+            // 重铸阶段网络瞬断不得伪装成 401：只有明确会话失效才返回 401，其余返回 502/504
+            const norm = normalizeMintFailure(re, e);
+            throw new UpstreamError(`云盘鉴权失效且 Token 重铸未成功：${norm.message}`, { status: norm.status });
           }
           this._syncOwner();
-        } else {
+        } else if (e.missingFolder) {
           this.log(`[mcloud] 云盘父目录不存在（目录可能被外部删除），执行自愈：清目录与文件缓存 → 重建目录链后重试（第 ${attempt + 1} 次）`);
+        } else {
+          this.log(`[mcloud] 云盘上传遇到瞬态网络/服务异常（${String(e.message || "").slice(0, 80)}），退避后自动重试（第 ${attempt + 1} 次）`);
+          await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
         }
       }
     }
-    const finalStatus = lastErr?.upstreamStatus || lastErr?.status || (lastErr?.auth ? 401 : 502);
-    throw new UpstreamError(lastErr?.message || "图片上传失败", { status: finalStatus });
+    const rawStatus = Number(lastErr?.upstreamStatus || lastErr?.status || 0);
+    // 明确鉴权失效（401）保留 401；明确客户端图片参数错误（400）保留 400；其余云盘/网络失败一律 502（不伪装成 400/401）
+    const finalStatus = (rawStatus === 401 || rawStatus === 400) ? rawStatus : 502;
+    const err = new UpstreamError(lastErr?.message || "图片上传失败", { status: finalStatus });
+    if (lastErr?.isNetworkError || isTransientNetworkError(lastErr)) err.isNetworkError = true;
+    throw err;
   }
 }

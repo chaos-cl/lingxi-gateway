@@ -303,7 +303,7 @@ console.log("\n=== 21. tool_choice 强制解析与指令渲染 ===");
   ok(parseToolChoice("auto", tools).required === false, "auto → 不强制");
   ok(parseToolChoice("required", []).required === false, "无工具清单 → 不强制");
   const d1 = renderToolChoiceDirective({ forced: "", required: true });
-  ok(d1.includes("必须") && d1.includes("<tool_call>"), "required 指令含强制措辞");
+  ok(d1.includes("必须") && d1.includes("```tool") && !d1.includes("<tool_call>"), "required 指令含强制措辞");
   const d2 = renderToolChoiceDirective({ forced: "Read", required: true });
   ok(d2.includes("Read"), "指定工具指令带工具名");
   ok(renderToolChoiceDirective({ forced: "", required: false }) === "", "非强制 → 空指令");

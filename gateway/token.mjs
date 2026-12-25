@@ -23,6 +23,36 @@ export const DEFAULT_MINT_URL = "https://smsrebuild10.mail.10086.cn/file/disk";
 export const DEFAULT_MINT_TIMEOUT_MS = 10000;
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 const REFRESH_AHEAD_MS = 24 * 3600 * 1000; // 过期前 1 天主动刷新
+export const DEFAULT_MINT_NETWORK_RETRIES = 2;
+export const DEFAULT_MINT_RETRY_DELAY_MS = 200;
+
+const NETWORK_CODE_SET = new Set([
+  "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN",
+  "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "EHOSTDOWN",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_ABORTED", "UND_ERR_REQ_RETRY",
+]);
+
+/**
+ * 判断是否为「网络瞬断 / 传输层失败」（而非凭据失效）。
+ * 例如 Node fetch 在 TCP 重置、TLS 握手超时、DNS 抖动时抛 TypeError: fetch failed（cause.code 为 ECONNRESET 等）。
+ */
+export function isTransientNetworkError(err) {
+  if (!err) return false;
+  if (err.isNetworkError === true) return true;
+  const status = Number(err.status ?? err.httpStatus ?? 0);
+  if (status === 401 || status === 403) return false;
+  if (status === 429 || (status >= 500 && status < 600)) return true;
+  const code = String(err?.cause?.code || err?.code || "");
+  if (code && NETWORK_CODE_SET.has(code)) return true;
+  const msg = String(err.message || err || "");
+  if (/FA_INVALID_SESSION|会话已过期|会话(?:已)?失效|User Session Expired/i.test(msg)) return false;
+  return /fetch failed|socket hang up|terminated|network\s*(?:error|unreachable)|TLS handshake timeout|connect timeout|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|ENOTFOUND/i.test(msg);
+}
+
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 export class TokenManager {
   /**
@@ -31,13 +61,22 @@ export class TokenManager {
    * @param {string} [opts.mintUrl] 铸造接口基础 URL（测试可注入本地 Mock）
    * @param {Function} [opts.fetchImpl] fetch 实现（默认 globalThis.fetch）
    * @param {number} [opts.mintTimeoutMs] 铸造超时毫秒数（默认 10000）
+   * @param {number} [opts.mintNetworkRetries] 铸造遇到快速网络瞬断/5xx 时的额外重试次数（默认 2，不含超时挂起）
+   * @param {number} [opts.mintRetryDelayMs] 铸造网络重试基础退避毫秒数（默认 200，第 n 次重试前等 n*delay）
    */
-  constructor({ sid, cookie, cacheFile = null, mintUrl = DEFAULT_MINT_URL, fetchImpl = null, mintTimeoutMs = DEFAULT_MINT_TIMEOUT_MS } = {}) {
+  constructor({
+    sid, cookie, cacheFile = null, mintUrl = DEFAULT_MINT_URL, fetchImpl = null,
+    mintTimeoutMs = DEFAULT_MINT_TIMEOUT_MS,
+    mintNetworkRetries = DEFAULT_MINT_NETWORK_RETRIES,
+    mintRetryDelayMs = DEFAULT_MINT_RETRY_DELAY_MS,
+  } = {}) {
     this.creds = { sid, cookie };
     this.cacheFile = cacheFile;
     this.mintUrl = mintUrl || DEFAULT_MINT_URL;
     this.fetchImpl = fetchImpl || ((...args) => globalThis.fetch(...args));
     this.mintTimeoutMs = mintTimeoutMs > 0 ? mintTimeoutMs : DEFAULT_MINT_TIMEOUT_MS;
+    this.mintNetworkRetries = Number.isFinite(mintNetworkRetries) && mintNetworkRetries >= 0 ? Math.floor(mintNetworkRetries) : DEFAULT_MINT_NETWORK_RETRIES;
+    this.mintRetryDelayMs = Number.isFinite(mintRetryDelayMs) && mintRetryDelayMs >= 0 ? mintRetryDelayMs : DEFAULT_MINT_RETRY_DELAY_MS;
     this.cache = this._loadFromDisk();
     this.minting = null;
   }
@@ -95,27 +134,59 @@ export class TokenManager {
     }
     const sep = this.mintUrl.includes("?") ? "&" : "?";
     const url = `${this.mintUrl}${sep}func=disk:queryUserToken&sid=${encodeURIComponent(sid)}&cguid=${Date.now()}&randnum=${Math.random()}`;
-    const timeoutSignal = AbortSignal.timeout(this.mintTimeoutMs);
-    let res, raw;
-    try {
-      res = await this.fetchImpl(url, {
-        method: "POST",
-        headers: {
-          Cookie: cookie,
-          "Content-Type": "application/xml",
-          Accept: "text/javascript",
-          Referer: "https://smsrebuild10.mail.10086.cn/proxy_2.htm",
-          "User-Agent": UA,
-        },
-        body: "<object></object>",
-        signal: timeoutSignal,
-      });
-      raw = await res.text();
-    } catch (e) {
-      if (e?.name === "TimeoutError" || timeoutSignal.aborted) {
-        throw new Error(`token 铸造超时（>${this.mintTimeoutMs}ms 未响应）：上游邮件令牌接口无响应，请稍后重试`);
+    let res = null, raw = "";
+    // 只对「快速网络瞬断（fetch failed / TCP 重置等）与 5xx/429」做有限重试；
+    // 挂起超时（10s 无响应）不重试，避免单次请求被拉长到 30s+。每次重试必须重建 AbortSignal（旧 signal 超时后已永久 aborted）。
+    for (let attempt = 0; ; attempt++) {
+      const timeoutSignal = AbortSignal.timeout(this.mintTimeoutMs);
+      let stage = "fetch";
+      try {
+        res = await this.fetchImpl(url, {
+          method: "POST",
+          headers: {
+            Cookie: cookie,
+            "Content-Type": "application/xml",
+            Accept: "text/javascript",
+            Referer: "https://smsrebuild10.mail.10086.cn/proxy_2.htm",
+            "User-Agent": UA,
+          },
+          body: "<object></object>",
+          signal: timeoutSignal,
+        });
+        stage = "body";
+        raw = await res.text();
+      } catch (e) {
+        const errCode = String(e?.cause?.code || e?.code || "");
+        const isTimeout = e?.name === "TimeoutError" || e?.code === 23 || errCode === "UND_ERR_HEADERS_TIMEOUT" || (timeoutSignal.aborted && timeoutSignal.reason?.name === "TimeoutError");
+        if (isTimeout) {
+          // 超时（无论来自本次 AbortSignal.timeout 还是 undici headersTimeout）一律不重试，避免挂起接口叠加数倍等待
+          const err = new Error(`token 铸造超时（${this.mintTimeoutMs}ms 内未收到完整响应）：上游邮件令牌接口无响应，请稍后重试`);
+          err.status = 504;
+          err.isNetworkError = true;
+          err.isTimeout = true;
+          throw err;
+        }
+        if (isTransientNetworkError(e) && attempt < this.mintNetworkRetries) {
+          await sleepMs(this.mintRetryDelayMs * (attempt + 1));
+          continue;
+        }
+        const err = new Error(`token 铸造网络请求失败（${stage === "body" ? "读取响应中断" : "连接异常"}：${e?.message || String(e)}）`);
+        err.status = 502;
+        err.isNetworkError = true;
+        err.cause = e;
+        throw err;
       }
-      throw e;
+      // 5xx / 429 属于上游服务或限流瞬态异常，可重试；重试仍失败按对应非 401 状态返回
+      if (res.status >= 500 || res.status === 429) {
+        if (attempt < this.mintNetworkRetries) {
+          await sleepMs(this.mintRetryDelayMs * (attempt + 1));
+          continue;
+        }
+        const err = new Error(`token 铸造接口暂不可用（HTTP ${res.status}），非凭据失效，请稍后重试`);
+        err.status = res.status;
+        throw err;
+      }
+      break;
     }
     let j = null;
     try {
@@ -127,16 +198,22 @@ export class TokenManager {
       if (code) j = { code, summary };
     }
     if (!j || j.code !== "S_OK" || !j.var?.data?.data?.token) {
-      if (j?.code === "FA_INVALID_SESSION") {
+      const codeUpper = String(j?.code || "").toUpperCase();
+      if (codeUpper === "FA_INVALID_SESSION" || codeUpper === "01000002") {
         const err = new Error(
-          "邮箱会话已过期（FA_INVALID_SESSION：User Session Expired）。请重新登录 mail.10086.cn → 打开 AI工作台 → 从 DevTools 导出新的 sid + cookie，写入 gateway/credentials.json"
+          `邮箱会话已过期（${codeUpper}：${j.summary || "User Session Expired"}）。请重新登录 mail.10086.cn → 打开 AI工作台 → 从 DevTools 导出新的 sid + cookie，写入 gateway/credentials.json`
         );
         err.status = 401;
+        err.isAuthError = true;
         throw err;
       }
       const detail = j ? JSON.stringify(j).slice(0, 200) : `HTTP ${res.status}，响应：${raw.slice(0, 120)}`;
-      const err = new Error(`token 铸造失败（${detail}）——sid/cookie 可能过期，请重新登录邮箱导出凭据`);
-      err.status = res.status === 401 ? 401 : 502;
+      const isHttp401 = res.status === 401;
+      const err = new Error(isHttp401
+        ? `token 铸造接口返回 HTTP 401（${detail}）：邮箱登录态无效，请重新登录 mail.10086.cn 更新凭据`
+        : `token 铸造失败（HTTP ${res.status}，${detail}）：非明确会话过期，可能为上游临时异常或参数异常`);
+      err.status = isHttp401 ? 401 : 502;
+      if (isHttp401) err.isAuthError = true;
       throw err;
     }
     const T = j.var.data.data;

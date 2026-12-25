@@ -45,6 +45,23 @@ const QUOTA_RE = /(配额|额度|quota|rate\s*limit|too\s*many\s*requests|请求
 const RISK_RE = /(风控|风险拦截|安全审核|内容违规|敏感词|触发安全|security\s+audit|risk\s+control)/i;
 const INPUT_LIMIT_RE = /(消息内容超过最大长度限制|超过最大长度|上下文.*(?:超限|过长|超出|长度限制|长度上限|token)|context.*(?:overflow|length|too\s+long)|maximum\s+context|参数错误)/i;
 
+export const DEFAULT_NETWORK_RETRIES = 2;
+export const DEFAULT_NETWORK_RETRY_DELAY_MS = 300;
+
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 是否为「可安全退避重试的未投递/建连阶段瞬态故障」。
+ * 硬性边界：只有 isConnectError / isNetworkError（明确发生在 chat.send 投递前或重铸 Token 阶段）才允许外层重连；
+ * 已经发出 chat.send 后收到的上游 5xx/429 业务帧、或投递后流内提前断开，绝不自动重发（防止同一会话重复插入用户消息或重复触发工具）。
+ */
+export function isTransientUpstreamFailure(err) {
+  if (!err || err.isAuthError || err.status === 401) return false;
+  return err.isConnectError === true || err.isNetworkError === true;
+}
+
 export function isAuthFailure(status, objOrMessage) {
   if (status === 401) return true;
   const msg = typeof objOrMessage === "string" ? objOrMessage : (objOrMessage?.message || objOrMessage?.summary || objOrMessage?.errorMessage || "");
@@ -162,6 +179,8 @@ export class Upstream {
     idleTimeoutMs = 120000,
     pingIntervalMs = 25000,
     maxSingleMessageChars = DEFAULT_MAX_SINGLE_MESSAGE_CHARS,
+    networkRetries = DEFAULT_NETWORK_RETRIES,
+    networkRetryDelayMs = DEFAULT_NETWORK_RETRY_DELAY_MS,
     onLog = null,
   } = {}) {
     this.tokens = tokens;
@@ -174,6 +193,8 @@ export class Upstream {
     this.idleTimeoutMs = idleTimeoutMs;
     this.pingIntervalMs = pingIntervalMs;
     this.maxSingleMessageChars = maxSingleMessageChars > 0 ? maxSingleMessageChars : DEFAULT_MAX_SINGLE_MESSAGE_CHARS;
+    this.networkRetries = Number.isFinite(networkRetries) && networkRetries >= 0 ? Math.floor(networkRetries) : DEFAULT_NETWORK_RETRIES;
+    this.networkRetryDelayMs = Number.isFinite(networkRetryDelayMs) && networkRetryDelayMs >= 0 ? networkRetryDelayMs : DEFAULT_NETWORK_RETRY_DELAY_MS;
     this.onLog = onLog;
     this._modelState = null; // 最近一次请求使用的 "model|think"（兼容 /healthz 与 admin 读取）
   }
@@ -262,8 +283,12 @@ export class Upstream {
       }
       const partAttach = (images.length && isLastPart) ? images : [];
       let attemptRetriedAuth = false;
+      let networkRetryCount = 0;
       let result;
-      // 支持单次分段内部的鉴权重试（最多 1 次重铸）
+      // 支持单次分段内部的重试：
+      //  1) 未投递安全重连（网络瞬断 / 建连失败 / 5xx / 429）：仅重试「尚未向服务端发出 chat.send 或未产生任何输出」的轮次，
+      //     避免同一 sessionId 里重复插入用户消息或重复执行工具；
+      //  2) 鉴权失效兜底重铸（最多 1 次）：只有明确鉴权失败才 invalidate 重铸；重铸时若遇网络瞬断按网络错误处理，绝不报假 401。
       while (true) {
         try {
           // 手动驱动内层迭代器，精确跟踪是否已向外 yield 业务正文/思考帧（_gw.progress 心跳不算业务帧）
@@ -290,7 +315,21 @@ export class Upstream {
           break;
         } catch (e) {
           if (signal?.aborted || e?.name === "AbortError" || (signal && e === signal.reason)) throw (signal.reason || e);
-          if (e?.isAuthError && !attemptRetriedAuth && !emittedToCaller) {
+          const transientUndelivered = !emittedToCaller && isTransientUpstreamFailure(e);
+
+          // A. 网络/连接瞬态故障（仅 chat.send 未投递或重铸 Token 阶段）：尚未向调用方输出任何内容时安全退避重连，
+          //    先沿用原 Token（不清缓存、不重铸），避免网络一抖就误伤好 Token。
+          if (transientUndelivered && networkRetryCount < this.networkRetries) {
+            networkRetryCount++;
+            const delayMs = this.networkRetryDelayMs * networkRetryCount;
+            this.onLog?.(`[upstream] 上游网络/连接瞬态异常（${e?.message || e}），${delayMs}ms 后进行第 ${networkRetryCount}/${this.networkRetries} 次安全重连（不触发 Token 重铸）`);
+            await sleepMs(delayMs);
+            if (signal?.aborted) throw (signal.reason || new Error("请求已取消"));
+            continue;
+          }
+
+          // B. 明确鉴权失效（isAuthError）：兜底重铸 Token 一次后重连
+          if (!emittedToCaller && !attemptRetriedAuth && e?.isAuthError) {
             attemptRetriedAuth = true;
             retriedAuth = true;
             this.onLog?.("[upstream] 上游鉴权失效，重铸 Token 后重连重试一次");
@@ -298,7 +337,22 @@ export class Upstream {
               this.tokens.invalidate();
               await this.tokens.get(true);
             } catch (mintErr) {
-              throw classifyUpstreamError(401, { message: mintErr?.message || e.message });
+              throw normalizeMintFailure(mintErr, e);
+            }
+            continue;
+          }
+
+          // C. 网络重试与兜底重铸都已用尽仍失败：若是重铸阶段抛出的网络错误，按非 401 网络错误抛出；
+          //    若建连始终失败且本次会话里从未成功重铸过，做最后一次重铸兜底（重铸失败由 normalizeMintFailure 保证绝不误报 401）。
+          if (!emittedToCaller && !attemptRetriedAuth && transientUndelivered) {
+            attemptRetriedAuth = true;
+            retriedAuth = true;
+            this.onLog?.("[upstream] 上游建连网络重试仍失败，做最后一次 Token 重铸兜底重连");
+            try {
+              this.tokens.invalidate();
+              await this.tokens.get(true);
+            } catch (mintErr) {
+              throw normalizeMintFailure(mintErr, e);
             }
             continue;
           }
@@ -349,6 +403,7 @@ export class Upstream {
     let roundId = "";
     let tid = "";
     let emittedAny = false;
+    let sentChatSend = false; // 是否已向服务端发出 chat.send
     let sawLifecycleFinal = false;
     let finished = false;
 
@@ -435,21 +490,30 @@ export class Upstream {
         const fail = (e) => { if (!settled) { settled = true; cleanupConnectTimer(); reject(e); } };
         const cleanupConnectTimer = () => { if (connectTimer) clearTimeout(connectTimer); };
         connectTimer = setTimeout(() => {
-          fail(new UpstreamError("上游 WebSocket 建连超时", { status: 504 }));
+          fail(Object.assign(new UpstreamError("上游 WebSocket 建连超时", { status: 504 }), { isConnectError: true }));
         }, this.connectTimeoutMs);
 
         ws.addEventListener("open", ok);
-        // 注意：WS 握手失败（error/close 发生在 open 之前）常见于 Token 失效（1006）或网络瞬断。
-        // 标记 isAuthError 供 chat() 在未产出任何业务帧时做一次重铸重试；若重铸后仍失败则返回 401/502 语义。
+        // WSS 握手阶段失败分两类（此时 chat.send 尚未发出，重连绝不会造成重复投递）：
+        //   - 网络层连接失败（error / 无状态码 1006 异常断开）→ isConnectError（瞬态网络故障），外层先退避重连，不直接清 Token；
+        //   - 服务端明确策略拒绝关闭（如鉴权拒绝 code 1008 或 reason 含鉴权关键字）→ isAuthError，触发鉴权重铸逻辑。
         ws.addEventListener("error", (ev) => {
           if (!settled) {
-            fail(Object.assign(new UpstreamError("上游 WebSocket 建连/握手失败：" + (ev.message || "网络或鉴权错误"), { status: 502 }), { isAuthError: true }));
+            fail(Object.assign(
+              new UpstreamError("上游 WebSocket 建连/握手失败：" + (ev.message || "网络连接异常"), { status: 502 }),
+              { isConnectError: true, isNetworkError: true },
+            ));
           }
         });
         ws.addEventListener("close", (ev) => {
           if (!settled) {
             const code = ev.code || 1006;
-            fail(Object.assign(new UpstreamError(`上游 WebSocket 握手被关闭 (code=${code} ${ev.reason || ""})`, { status: 502 }), { isAuthError: true }));
+            const reason = String(ev.reason || "");
+            const explicitAuthClose = code === 1008 || isAuthFailure(200, { message: reason }) || (code !== 1006 && /auth|token|unauthorized|鉴权|登录|未授权/i.test(reason));
+            fail(Object.assign(
+              new UpstreamError(`上游 WebSocket 握手被关闭 (code=${code}${reason ? " " + reason : ""})`, { status: explicitAuthClose ? 401 : 502 }),
+              explicitAuthClose ? { isAuthError: true } : { isConnectError: true, isNetworkError: true },
+            ));
           }
         });
       });
@@ -623,6 +687,7 @@ export class Upstream {
 
       const built = this._buildSendFrame({ model, think, message, sessionId: sid, webSearch, images, deviceId });
       tid = built.tid;
+      sentChatSend = true; // chat.send 一旦发出，后续网络重连不得盲目重发（防止会话重复插入用户消息/重复触发工具）
       ws.send(built.frame);
 
       // 3. 消费事件队列
@@ -653,7 +718,7 @@ export class Upstream {
           if (emittedAny) {
             return { incomplete: true, sessionId: sid, emittedAny, error: `上游流空闲超时（${this.idleTimeoutMs}ms 无响应，未收到 lifecycle final）` };
           }
-          throw new UpstreamError(`上游响应超时（${this.idleTimeoutMs}ms 未收到完整响应）`, { status: 504 });
+          throw new UpstreamError(`上游响应超时（${this.idleTimeoutMs}ms 未收到完整响应）`, { status: 504, code: "UPSTREAM_IDLE_TIMEOUT" });
         }
         if (item.type === "error") {
           throw item.error;
@@ -661,6 +726,14 @@ export class Upstream {
         if (item.type === "close") {
           if (emittedAny) {
             return { incomplete: true, sessionId: sid, emittedAny, error: `上游 WebSocket 提前断开（code=${item.code} ${item.reason}，未收到 lifecycle final）` };
+          }
+          // 未投递 chat.send（如 WS open 后握手/hello 阶段即断）：属于可安全重连的网络异常；
+          // 已投递 chat.send 后才断开：不盲目重发同一会话消息，直接抛 502（交给外层/客户端决定是否重试）。
+          if (!sentChatSend) {
+            throw Object.assign(
+              new UpstreamError(`上游 WebSocket 建连后未投递即断开（code=${item.code} ${item.reason}）`, { status: 502 }),
+              { isConnectError: true, isNetworkError: true },
+            );
           }
           throw new UpstreamError(`上游 WebSocket 提前断开（code=${item.code} ${item.reason}）`, { status: 502 });
         }
@@ -728,6 +801,36 @@ export class Upstream {
       cleanup();
     }
   }
+}
+
+/**
+ * 归一化「重铸 Token 阶段抛出的异常」，核心原则：只有上游明确说会话失效（401 / FA_INVALID_SESSION）才判鉴权失效。
+ * 网络瞬断（fetch failed）、铸造超时、5xx/429 等一律映射为非 401 的瞬态错误，不伪造 authentication_error。
+ */
+export function normalizeMintFailure(mintErr, originalErr) {
+  const msg = String(mintErr?.message || mintErr || "未知错误");
+  const mintStatus = Number(mintErr?.status || 0);
+  // 注意：不能对 mintErr.message 跑宽泛的 AUTH_PHRASE_RE（里面有“请重新登录导出凭据”这类提示语），
+  // 只有 status===401 / 显式 isAuthError / 内嵌硬鉴权错误码（FA_INVALID_SESSION、01000002）才算真鉴权失效。
+  const hardCodeMatch = /FA_INVALID_SESSION|01000002|User Session Expired/.test(msg);
+  const isExplicitAuth = mintStatus === 401 || mintErr?.isAuthError === true || hardCodeMatch;
+  if (isExplicitAuth) {
+    const e = classifyUpstreamError(401, { message: msg });
+    e.isAuthError = true;
+    return e;
+  }
+  // 网络瞬断 / 超时 / 上游 5xx / 限流：映射 502（或保留 504/429），明确告知是重铸通道网络/服务故障而非 Token 失效
+  if (mintStatus === 504 || /超时/.test(msg)) {
+    return new UpstreamError(`上游重铸 Token 超时（非凭据失效）：${msg}`, { status: 504, upstream: mintErr });
+  }
+  if (mintStatus === 429) {
+    return new UpstreamError(`上游重铸 Token 触发限流（非凭据失效）：${msg}`, { status: 429, upstream: mintErr });
+  }
+  const e = new UpstreamError(`上游重铸 Token 失败（网络/服务异常，非凭据失效）：${msg}`, { status: 502, upstream: mintErr });
+  e.isNetworkError = mintErr?.isNetworkError !== false;
+  // 保留原始异常引用便于诊断（注意不能让外层又把 originalErr 当成鉴权失败）
+  void originalErr;
+  return e;
 }
 
 /** 与官方前端 qr(e) 完全一致的多段正文合并算法 */

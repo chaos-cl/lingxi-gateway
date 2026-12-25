@@ -316,8 +316,11 @@ export class Mock139Server {
     this.mintStatus = 200;
     this.mintBody = null;
     this.mintTokenSeq = 0;
+    this.mintFaults = []; // 按顺序注入的铸造故障："reset"（TCP 直接断开→fetch failed）或 { status: 503 }
+    this.wsHandshakeFaults = []; // 按顺序注入的 WS 握手故障："reset" 或 { status: 503 }（chat.send 尚未投递）
 
     this.mcloudAuthFailCount = 0;
+    this.mcloudNetworkFaults = []; // "reset" 或 { status: 503 }，按顺序作用于 /hcy/file/create
     this.mcloudMissingFolderCount = 0;
     this.rapidUploadDefault = false;
     this.deletedFolders = new Set();
@@ -373,6 +376,19 @@ export class Mock139Server {
         if (u.pathname !== "/ws/agent/chat") {
           socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
           socket.destroy();
+          return;
+        }
+        if (this.wsHandshakeFaults.length) {
+          const fault = this.wsHandshakeFaults.shift();
+          this.stats.wsHandshakeRejected = (this.stats.wsHandshakeRejected || 0) + 1;
+          if (fault === "reset" || fault?.type === "reset") {
+            socket.destroy(); // TCP RST/FIN，客户端 WS 在 open 前收到 error+close(1006)
+            return;
+          }
+          const status = Number(fault?.status || 503);
+          socket.write(`HTTP/1.1 ${status} Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => {
+            try { socket.destroy(); } catch { /* ignore */ }
+          });
           return;
         }
         const key = req.headers["sec-websocket-key"];
@@ -662,6 +678,20 @@ export class Mock139Server {
 
     if (req.method === "POST" && p === "/file/disk" && u.searchParams.get("func") === "disk:queryUserToken") {
       this.stats.mintPosts++;
+      if (this.mintFaults.length) {
+        const fault = this.mintFaults.shift();
+        if (fault === "reset" || fault?.type === "reset") {
+          // 不发送任何 HTTP 响应头，直接销毁底层 socket，客户端 fetch 真实抛 TypeError: fetch failed
+          req.socket.destroy();
+          return;
+        }
+        const status = Number(fault?.status || 502);
+        res.writeHead(status, { "content-type": "application/json", "connection": "close" });
+        res.end(JSON.stringify({ code: `HTTP_${status}`, message: `模拟铸造接口 ${status} 故障` }), () => {
+          try { req.socket.destroy(); } catch { /* ignore */ }
+        });
+        return;
+      }
       if (this.mintMode === "hang") {
         res.on("close", () => { if (!res.writableEnded) this.stats.mintAborts++; });
         req.on("close", () => {});
@@ -697,6 +727,17 @@ export class Mock139Server {
     }
 
     if (req.method === "POST" && p === "/hcy/file/create") {
+      if (this.mcloudNetworkFaults.length) {
+        const fault = this.mcloudNetworkFaults.shift();
+        if (fault === "reset" || fault?.type === "reset") {
+          req.socket.destroy();
+          return;
+        }
+        const status = Number(fault?.status || 503);
+        res.writeHead(status, { "content-type": "application/json", "connection": "close" });
+        res.end(JSON.stringify({ code: `HTTP_${status}`, message: `模拟云盘 ${status} 故障` }));
+        return;
+      }
       const raw = (await this._readBody(req)).toString("utf8");
       const body = JSON.parse(raw || "{}");
       if (this.mcloudAuthFailCount > 0) {
