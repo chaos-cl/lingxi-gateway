@@ -145,3 +145,23 @@ test("提示词与约束辅助函数：不引入清单外编程工具词汇，to
   const forcedDir = __internals.renderToolChoiceDirective({ required: true, forced: "get_time" }, TOOLS);
   assert.ok(forcedDir.includes('"timezone":"Asia/Shanghai"'), "forced 指令示例应从 Schema description 提取真实示例值");
 });
+
+test("工具说明与 tool_choice 要求前置到对话正文之前、用户最新问题位于末尾（规避上游 data_boundary 把尾部工具说明误判为用户资料）", async (t) => {
+  const { port, mock } = await withGateway(t);
+  mock.chatRequests.length = 0;
+  mock.pushChat({ text: '```tool\n{"name":"get_weather","arguments":{"city":"广州"}}\n```' });
+  const r = await postChat(port, {
+    model: "blian_qwen38_flash", stream: false, tools: TOOLS, tool_choice: "required",
+    messages: [
+      { role: "system", content: "你是助手" },
+      { role: "user", content: "用户最新问题：查一下广州气温" },
+    ],
+  });
+  assert.equal(r.httpStatus, 200);
+  const sent = mock.chatRequests[0].params?.message || "";
+  const idxTools = sent.indexOf("# 可用工具");
+  const idxChoice = sent.indexOf("# 本轮调用要求");
+  const idxUserQ = sent.indexOf("用户最新问题：查一下广州气温");
+  assert.ok(idxTools >= 0 && idxChoice > idxTools && idxUserQ > idxChoice, `顺序应为 可用工具(${idxTools}) < 本轮要求(${idxChoice}) < 用户问题(${idxUserQ})`);
+  assert.ok(sent.trim().includes("如需调用上面列出的工具来处理上述请求"));
+});

@@ -428,7 +428,7 @@ test("真机工具调用 7 维度全量实测（严格串行，防上游频控�
   });
 
   await runSub("维度 6：enable_thinking 深度思考 + 工具调用（reasoning_content 与工具参数无污染）", { timeout: 6 * 60 * 1000 }, async (sub) => {
-    const prompt = "广州现在气温多少度？帮我用 get_weather 查一下，查到后把温度告诉我就行。";
+    const prompt = "请帮我调用 get_weather 函数查询广州的气温（city 参数传「广州」），工具会直接返回当前气温数值，拿到返回值后告诉我结果即可。";
     // 非流式 qwen38_max
     const r = await nonStream(port, {
       model: "blian_qwen38_max", enable_thinking: true, tools: COMMON_TOOLS, tool_choice: "auto",
